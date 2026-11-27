@@ -1,1 +1,13 @@
 node_modules/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
+
+# logs, local env, future build output
+*.log
+.env
+.env.*
+coverage/
+dist/
