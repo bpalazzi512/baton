@@ -1,6 +1,6 @@
-# Spike findings (2026-11-24)
+# Driving Claude Code headlessly: findings
 
-Claude Code 2.1.331, Node 22, VS Code 1.115.0, Cursor 2.5.26. Scripts: `spike/stream.mjs`, `spike/master-mcp.mjs`.
+Claude Code 2.1.331, Node 22, VS Code 1.115.0, Cursor 2.5.26. From two throwaway spike scripts (kept out of the repo) run on 2026-11-24.
 
 ## Works as planned
 - **Long-lived stream-json session.** Spawned with `claude -p --input-format stream-json --output-format stream-json --verbose`. Each stdin line `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"..."}]}}` is one turn, and the process stays alive between turns.

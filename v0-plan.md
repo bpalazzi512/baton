@@ -184,7 +184,7 @@ For debugging or steering a thread by hand, `t` opens its session as a real, int
 `editor` (default `code`), `terminal` (command template for the `t` handoff, default macOS Terminal), `notify` (macOS notifications when a thread needs you, default off), `maxRunningThreads` (default 5), `mainBranch` (default `main`), `claudePath`, `threadSystemPrompt`. Per-repo settings (`worktreeSetup`) can also live in `.baton.json` at the repo root.
 
 ## Milestones
-0. ~~**Spike**~~ done. See `spike/FINDINGS.md`.
+0. ~~**Spike**~~ done. See [`docs/claude-code-protocol.md`](docs/claude-code-protocol.md).
 1. ~~**One thread end to end:**~~ done. Worktree, SessionRunner, todo/follow-up queue, checkpoint commits, minimal Ink view. Run with `bin/baton` inside a repo.
 2. ~~**Many threads:**~~ done. Thread list with a Master row (typing there starts a new thread; the selected row is where you type), ↑/↓ threads and → / ← into todos, a running-thread cap with fair queueing, the needs-you flag (sidebar badge, header count, bell, `n`), non-blocking thread creation, and worktree setup (`.baton.json`, `setting-up`, `r`/`s`, one-time hint).
 3. ~~**Finish threads:**~~ done. `m` → merge confirmation panel (commit message, todos with unfinished ones flagged, diffstat, warnings/blockers) → `y` squashes, rebases onto the base branch (conflicts go back to the thread, then `m` again), fast-forwards the base in the main checkout, removes the worktree and branch. `x` → discard confirmation → removes them without merging. The master's integration check and post-merge syncing stay in milestone 7.
@@ -202,6 +202,6 @@ Multiple repos, pushing or opening PRs, sandboxing beyond worktrees, threads cre
 ## Risks / open items
 - **Bypassed permissions:** threads can run any command, and the worktree isn't a sandbox. That's acceptable for V0 on your own machine, but it's worth noting.
 - **Shared rate limits:** 5 threads plus the master all draw on one subscription, so a rate limit pauses threads instead of erroring them out.
-- **stream-json is an unofficial interface:** the event shapes are recorded in `spike/FINDINGS.md`. Parse defensively and ignore unknown event types, since the CLI can change between versions.
+- **stream-json is an unofficial interface:** the event shapes are recorded in `docs/claude-code-protocol.md`. Parse defensively and ignore unknown event types, since the CLI can change between versions.
 - **Integration check latency and cost:** it adds one master turn (a few seconds of reading) to every `m`. If that's annoying for small threads, the master can short-circuit with "no linked threads, nothing recently merged that this touches".
 - **Diff review:** not yet tested is whether `git.viewStagedChanges` opens the multi-diff editor for a worktree.
