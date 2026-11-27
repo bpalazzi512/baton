@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { endsWithQuestion, Thread, summarizeToolUse } from '../src/thread.ts';
+import { endsWithQuestion, Thread, summarizeToolUse, threadSystemPrompt } from '../src/thread.ts';
 import { FAKE_CLAUDE, gitOut, makeRepo, waitFor } from './helpers.ts';
 
 const opts = { claudePath: FAKE_CLAUDE };
@@ -241,4 +241,12 @@ test('endsWithQuestion', () => {
   assert.equal(endsWithQuestion('Want me to add tests?**'), true);
   assert.equal(endsWithQuestion('I fixed it. Why? Because the cache was stale.'), false);
   assert.equal(endsWithQuestion(''), false);
+});
+
+test('the thread prompt tells Claude where its work is visible and how to point the user there', () => {
+  const p = threadSystemPrompt({ title: 'Greet', worktreePath: '/h/wt/greet', branch: 'harness/greet', baseBranch: 'main' });
+  assert.match(p, /NOT in the user's main checkout/);
+  assert.match(p, /`cd \/h\/wt\/greet`/);
+  assert.match(p, /git diff main\.\.\.harness\/greet/);
+  assert.match(p, /Never suggest `git checkout harness\/greet`/);
 });
