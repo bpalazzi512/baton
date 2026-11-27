@@ -19,13 +19,21 @@ const MOUSE_OFF = '\x1b[?1006l\x1b[?1000l';
 
 /**
  * Run full-screen in the terminal's alternate buffer (like vim/htop): the UI owns the whole window,
- * and your scrollback is restored untouched on exit. Returns a function that restores the terminal.
+ * and your scrollback is restored untouched on exit. Returns `restore` (gives the terminal back) and
+ * `setMouse` (turns mouse capture on or off, e.g. off in full-width mode so the terminal can select text).
  */
-function enterAlternateScreen(): () => void {
+function enterAlternateScreen(): { restore: () => void; setMouse: (on: boolean) => void } {
   const out = process.stdout;
-  if (!out.isTTY || process.env.BATON_NO_ALT_SCREEN) return () => {};
-  const mouse = !process.env.BATON_NO_MOUSE;
+  if (!out.isTTY || process.env.BATON_NO_ALT_SCREEN) return { restore: () => {}, setMouse: () => {} };
+  const allowMouse = !process.env.BATON_NO_MOUSE;
+  let mouse = allowMouse;
   out.write(ENTER_ALT_SCREEN + CLEAR_SCREEN + (mouse ? MOUSE_ON : ''));
+  const setMouse = (on: boolean) => {
+    const next = on && allowMouse;
+    if (next === mouse || restored) return;
+    mouse = next;
+    out.write(next ? MOUSE_ON : MOUSE_OFF);
+  };
   // Resizing (including zooming in/out) reflows the terminal; wipe the old frame so none of it is left
   // behind. Registered before Ink's own resize handler, so Ink redraws onto a clean screen.
   const onResize = () => out.write(CLEAR_SCREEN);
@@ -50,7 +58,7 @@ function enterAlternateScreen(): () => void {
     console.error(err);
     process.exit(1);
   });
-  return restore;
+  return { restore, setMouse };
 }
 
 async function main() {
@@ -68,13 +76,13 @@ async function main() {
     claudePath,
     titler: process.env.BATON_NO_TITLES ? undefined : claudeTitler({ claudePath, model: process.env.BATON_TITLE_MODEL }),
   };
-  const restoreScreen = enterAlternateScreen();
+  const screen = enterAlternateScreen();
   const maxRunning = process.env.BATON_MAX_THREADS ? Number(process.env.BATON_MAX_THREADS) : undefined;
-  const app = render(<App repoRoot={root} baseBranch={baseBranch} sessionOpts={sessionOpts} maxRunning={maxRunning} />, { exitOnCtrlC: false });
+  const app = render(<App repoRoot={root} baseBranch={baseBranch} sessionOpts={sessionOpts} maxRunning={maxRunning} onMouseCapture={screen.setMouse} />, { exitOnCtrlC: false });
   try {
     await app.waitUntilExit();
   } finally {
-    restoreScreen();
+    screen.restore();
   }
 }
 

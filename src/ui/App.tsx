@@ -32,6 +32,11 @@ export interface AppProps {
   /** Max threads running a turn at once (default: repo config or 5). */
   maxRunning?: number;
   onExit?: () => Promise<void> | void;
+  /**
+   * Turn the terminal's mouse capture on or off. It's on normally (the wheel scrolls the transcript) and off
+   * in full-width mode, so a plain drag selects text there.
+   */
+  onMouseCapture?: (on: boolean) => void;
 }
 
 type Mode = 'todo' | 'followup' | 'now';
@@ -320,7 +325,7 @@ function masterLines(manager: ThreadManager, width: number): StyledLine[] {
   return out;
 }
 
-export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, initialThread, createThread, nameThread, nameTimeoutMs, maxRunning, onExit }: AppProps) {
+export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, initialThread, createThread, nameThread, nameTimeoutMs, maxRunning, onExit, onMouseCapture }: AppProps) {
   const { exit } = useApp();
   const size = useTerminalSize();
   const managerRef = useRef<ThreadManager | null>(null);
@@ -492,8 +497,12 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
   };
 
   const toggleSidebar = () => {
+    setNotice(hideSidebar ? null : 'Full width: drag to select text · PgUp/PgDn scroll · f to go back');
     setHideSidebar((h) => !h);
   };
+  useEffect(() => {
+    onMouseCapture?.(!hideSidebar);
+  }, [hideSidebar, onMouseCapture]);
 
   /** Copy the selected thread's last Claude reply, as the raw markdown it sent (no wrapping or bullets). */
   const copyLastReply = () => {

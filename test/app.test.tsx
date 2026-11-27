@@ -820,3 +820,23 @@ test('the mouse wheel scrolls the transcript, not input history or the thread li
     repo2.cleanup();
   }
 });
+
+test('full-width mode releases the mouse so the terminal can select text; leaving it captures again', async () => {
+  const calls: boolean[] = [];
+  const { lastFrame, stdin, unmount } = render(<App repoRoot={repo.root} baseBranch="main" onMouseCapture={(on) => calls.push(on)} />);
+  try {
+    await tick();
+    assert.deepEqual(calls, [true], 'captured at start');
+    stdin.write('\u001B');
+    await tick();
+    stdin.write('f');
+    await tick();
+    assert.deepEqual(calls, [true, false]);
+    assert.match(lastFrame()!, /drag to select text/);
+    stdin.write('f');
+    await tick();
+    assert.deepEqual(calls, [true, false, true]);
+  } finally {
+    unmount();
+  }
+});
