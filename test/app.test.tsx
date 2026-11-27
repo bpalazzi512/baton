@@ -1,0 +1,500 @@
+import assert from 'node:assert/strict';
+import { after, before, describe, test } from 'node:test';
+import { render } from 'ink-testing-library';
+import { Thread } from '../src/thread.ts';
+import { App, layoutTodos, layoutTranscript } from '../src/ui/App.tsx';
+import { lineText, renderMarkdown } from '../src/ui/markdown.ts';
+import { FAKE_CLAUDE, makeRepo, waitFor } from './helpers.ts';
+
+let repo: ReturnType<typeof makeRepo>;
+before(() => {
+  repo = makeRepo();
+});
+after(() => repo.cleanup());
+
+const tick = () => new Promise((r) => setTimeout(r, 30));
+async function type(stdin: { write: (s: string) => void }, text: string) {
+  for (const ch of text) {
+    stdin.write(ch);
+    await tick();
+  }
+}
+
+test('first message creates a thread; Tab switches to follow-up; Esc enters nav', async () => {
+  let created: Thread | undefined;
+  const { lastFrame, stdin, unmount } = render(
+    <App
+      repoRoot={repo.root}
+      baseBranch="main"
+      createThread={async (title) => (created = await Thread.create(repo.root, title, 'main', { claudePath: FAKE_CLAUDE }))}
+    />,
+  );
+  try {
+    assert.match(lastFrame()!, /No thread yet/);
+    assert.match(lastFrame()!, /→ new thread/);
+    assert.match(lastFrame()!, /> .*Describe a task to start a thread/, 'placeholder in the empty box');
+    await type(stdin, 'hello world');
+    stdin.write('\r');
+    await waitFor(() => !!created && created.state.items[0]?.status === 'done', 5000, 'first todo');
+    await tick();
+    const frame = lastFrame()!;
+    assert.match(frame, /hello-world/);
+    assert.match(frame, /echo: hello world/);
+    assert.match(frame, /→ hello-world · TODO/);
+    assert.match(frame, /5h 12%/);
+
+    stdin.write('\t');
+    await tick();
+    assert.match(lastFrame()!, /FOLLOW-UP/);
+    await type(stdin, 'more');
+    stdin.write('\r');
+    await waitFor(() => created!.state.items.length === 2 && created!.state.items[1]!.status === 'done', 5000, 'follow-up');
+    assert.equal(created!.state.items[1]!.kind, 'followup');
+
+    stdin.write('\t');
+    await tick();
+    assert.match(lastFrame()!, /→ hello-world · NOW/);
+    assert.match(lastFrame()!, /interrupts and sends now/);
+    await type(stdin, 'go');
+    stdin.write('\r');
+    await waitFor(() => created!.state.items.length === 3 && created!.state.items[2]!.status === 'done', 5000, 'now');
+    assert.equal(created!.state.items[2]!.kind, 'now');
+    stdin.write('\t');
+    await tick();
+    assert.match(lastFrame()!, /→ hello-world · TODO/, 'Tab cycles back to todo');
+
+    stdin.write('\u001B');
+    await tick();
+    assert.match(lastFrame()!, /nav: /);
+  } finally {
+    await created?.stop();
+    unmount();
+  }
+});
+
+const texts = (lines: { segs: any[] }[]) => lines.map((l) => lineText(l.segs));
+
+test('layoutTranscript wraps at word boundaries, with the ⏺ bullet on assistant text', () => {
+  const lines = layoutTranscript([{ kind: 'assistant', text: 'the harness checkpoint commits' }], 14, 10);
+  assert.deepEqual(texts(lines), ['⏺ the harness', '  checkpoint', '  commits']);
+});
+
+test('layoutTranscript renders tool calls like Claude Code and keeps the tail', () => {
+  const lines = layoutTranscript(
+    [
+      { kind: 'user', text: 'first' },
+      { kind: 'tool', text: 'Write(a.ts)\nWrote 3 lines to a.ts' },
+      { kind: 'harness', text: '✓ checkpoint abc123' },
+    ],
+    40,
+    4,
+  );
+  assert.deepEqual(texts(lines), ['', '⏺ Write(a.ts)', '  ⎿  Wrote 3 lines to a.ts', '· ✓ checkpoint abc123']);
+  const tool = lines[1]!.segs;
+  assert.equal(tool[0]!.color, 'green');
+  assert.equal(tool[1]!.text, 'Write');
+  assert.equal(tool[1]!.bold, true);
+});
+
+test('layoutTodos: collapsed truncates, expanded wraps the full text', () => {
+  const items = [
+    { id: 'a', kind: 'todo' as const, text: 'Short one', status: 'done' as const },
+    { id: 'b', kind: 'todo' as const, text: 'Add a README.md section documenting greet with examples', status: 'active' as const },
+  ];
+  const collapsed = layoutTodos(items, 'b', new Set(), 24, 10);
+  assert.deepEqual(collapsed.map((r) => r.text), ['Short one', 'Add a README.md secti…']);
+  assert.equal(collapsed[1]!.selected, true);
+  const open = layoutTodos(items, 'b', new Set(['b']), 24, 10);
+  assert.deepEqual(open.map((r) => r.text), ['Short one', 'Add a README.md', 'section documenting', 'greet with examples']);
+  assert.equal(open[1]!.glyph?.glyph, '▶');
+  assert.equal(open[2]!.glyph, undefined);
+  // Window keeps the selected item visible.
+  const windowed = layoutTodos(items, 'a', new Set(['b']), 24, 2);
+  assert.equal(windowed[0]!.text, 'Short one');
+});
+
+test('Esc selects the active todo; Space expands it', async () => {
+  const repo2 = makeRepo();
+  const t = await Thread.create(repo2.root, 'expand', 'main', { claudePath: FAKE_CLAUDE });
+  t.addTodo('slow');
+  t.addTodo('a pending todo whose text is much longer than the sidebar is wide, so it truncates');
+  const { lastFrame, stdin, unmount } = render(<App repoRoot={repo2.root} baseBranch="main" initialThread={t} />);
+  try {
+    await tick();
+    assert.doesNotMatch(lastFrame()!, /so it truncates/);
+    stdin.write('\u001B');
+    await tick();
+    stdin.write('\u001B[B'); // down arrow -> the long todo
+    await tick();
+    stdin.write(' ');
+    await tick();
+    assert.match(lastFrame()!, /so it truncates/);
+    stdin.write(' ');
+    await tick();
+    assert.doesNotMatch(lastFrame()!, /so it truncates/);
+  } finally {
+    await t.stop();
+    unmount();
+    repo2.cleanup();
+  }
+});
+
+test('layoutTodos: collapsed shows the title, expanded shows the verbatim text', () => {
+  const items = [{ id: 'a', kind: 'todo' as const, text: 'Add a README.md section documenting greet', title: 'Document greet', status: 'done' as const }];
+  assert.deepEqual(layoutTodos(items, undefined, new Set(), 30, 10).map((r) => r.text), ['Document greet']);
+  assert.deepEqual(layoutTodos(items, undefined, new Set(['a']), 30, 10).map((r) => r.text), ['Add a README.md section', 'documenting greet']);
+});
+
+describe('renderMarkdown', () => {
+  const md = (src: string, width = 60) => renderMarkdown(src, width);
+  const plain = (src: string, width = 60) => md(src, width).map(lineText);
+
+  test('headings lose their # and are bold', () => {
+    const lines = md('## Summary\n\nDone.');
+    assert.deepEqual(lines.map(lineText), ['Summary', '', 'Done.']);
+    assert.equal(lines[0]![0]!.bold, true);
+  });
+
+  test('bold, italic and inline code are styled, with markers removed', () => {
+    const [line] = md('Use **bold**, *italic* and `code` here');
+    assert.equal(lineText(line!), 'Use bold, italic and code here');
+    const by = (t: string) => line!.find((s) => s.text === t)!;
+    assert.equal(by('bold').bold, true);
+    assert.equal(by('italic').italic, true);
+    assert.ok(by('code').color);
+  });
+
+  test('lists keep markers and indent wrapped lines under the text', () => {
+    assert.deepEqual(plain('- alpha beta gamma delta\n- two\n\n1. one\n2. second', 16), [
+      '- alpha beta',
+      '  gamma delta',
+      '- two',
+      '',
+      '1. one',
+      '2. second',
+    ]);
+  });
+
+  test('a list after a paragraph gets a blank line, even when indented', () => {
+    assert.deepEqual(
+      renderMarkdown('Intro.\n- a\n- b', 40, [{ text: '⏺ ' }], [{ text: '  ' }]).map((l) => lineText(l).trimEnd()),
+      ['⏺ Intro.', '', '  - a', '  - b'],
+    );
+  });
+
+  test('nested lists indent', () => {
+    assert.deepEqual(plain('- a\n  - b\n- c'), ['- a', '  - b', '- c']);
+  });
+
+  test('code blocks drop the fences and keep the code verbatim', () => {
+    const lines = md('Here:\n\n```js\nconst x = 1;\nconsole.log(x);\n```');
+    const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '');
+    assert.deepEqual(lines.map((l) => strip(lineText(l))), ['Here:', '', 'const x = 1;', 'console.log(x);']);
+    assert.equal(lines[2]![0]!.ansi, true);
+  });
+
+  test('tables render as a grid', () => {
+    assert.deepEqual(plain('| a | bb |\n|---|---|\n| 1 | 2 |'), [
+      '┌───┬────┐',
+      '│ a │ bb │',
+      '├───┼────┤',
+      '│ 1 │ 2  │',
+      '└───┴────┘',
+    ]);
+  });
+
+  test('first-line prefix and indent (assistant bullet)', () => {
+    assert.deepEqual(renderMarkdown('# Title\n\ntext', 40, [{ text: '⏺ ' }], [{ text: '  ' }]).map((l) => lineText(l).trimEnd()), ['⏺ Title', '', '  text']);
+  });
+
+  test('HTML entities are unescaped', () => {
+    assert.deepEqual(plain('a `<div>` & "b"'), ['a <div> & "b"']);
+  });
+});
+
+describe('computeLayout', () => {
+  test('normal terminal: full sidebar, frame is rows - 1 tall', async () => {
+    const { computeLayout } = await import('../src/ui/layout.ts');
+    const l = computeLayout(120, 40);
+    assert.equal(l.sidebarWidth, 34);
+    assert.equal(l.bodyHeight, 34);
+    assert.equal(1 + l.bodyHeight + 3 + 1, 40 - 1, 'header + body + input + help fits with a spare row');
+    assert.equal(l.tooSmall, false);
+  });
+  test('zoomed in: sidebar shrinks, then hides', async () => {
+    const { computeLayout } = await import('../src/ui/layout.ts');
+    assert.equal(computeLayout(80, 24).sidebarWidth, 27);
+    assert.equal(computeLayout(60, 24).sidebarWidth, 0);
+    assert.equal(computeLayout(60, 24).transcriptWidth, 58);
+  });
+  test('too small', async () => {
+    const { computeLayout } = await import('../src/ui/layout.ts');
+    assert.equal(computeLayout(39, 30).tooSmall, true);
+    assert.equal(computeLayout(80, 9).tooSmall, true);
+  });
+});
+
+describe('input box', () => {
+  test('computeLayout: the box grows with input and the body shrinks, up to a cap', async () => {
+    const { computeLayout, maxInputLines } = await import('../src/ui/layout.ts');
+    assert.equal(computeLayout(100, 30, 1).bodyHeight, 24);
+    assert.equal(computeLayout(100, 30, 4).bodyHeight, 21);
+    assert.equal(maxInputLines(30), 10);
+    assert.equal(computeLayout(100, 30, 50).inputLines, 10);
+    assert.equal(computeLayout(100, 12, 50).inputLines, 4);
+  });
+
+  test('long input wraps in the rendered box instead of running off the line', async () => {
+    const repo3 = makeRepo();
+    const { lastFrame, stdin, unmount } = render(<App repoRoot={repo3.root} baseBranch="main" />);
+    try {
+      const text = 'please refactor the session runner so that it supports multiple concurrent threads and add tests for every edge case you find';
+      stdin.write(text); // arrives as one chunk, like a paste
+      await tick();
+      const frame = lastFrame()!;
+      const all = frame.split('\n');
+      const start = all.findIndex((l) => l.startsWith('│ > '));
+      const end = all.findIndex((l, i) => i > start && l.startsWith('╰'));
+      const boxLines = all.slice(start, end);
+      assert.ok(boxLines.length >= 2, `expected the input to wrap onto several lines:\n${frame}`);
+      assert.match(boxLines[0]!, /^│ > please refactor/);
+      assert.match(frame, /every edge case you find/);
+      assert.ok(frame.split('\n').every((l) => l.length <= 100), 'nothing runs past the terminal width');
+      stdin.write('\nsecond line');
+      await tick();
+      assert.match(lastFrame()!, /│   second line/);
+    } finally {
+      unmount();
+      repo3.cleanup();
+    }
+  });
+});
+
+describe('input editing in the app', () => {
+  const LEFT = '\u001B[D';
+  const UP = '\u001B[A';
+  const DOWN = '\u001B[B';
+  const boxText = (frame: string) => {
+    const all = frame.split('\n');
+    const start = all.findIndex((l) => l.startsWith('│ > '));
+    const end = all.findIndex((l, i) => i > start && l.startsWith('╰'));
+    return all.slice(start, end).map((l) => l.replace(/^│ /, '').replace(/\s*│$/, '')).join('\n');
+  };
+
+  test('cursor movement edits in the middle; backslash-Enter adds a newline; Enter sends', async () => {
+    const repo4 = makeRepo();
+    let sent: string | undefined;
+    const fakeThread = { state: { slug: 'x', status: 'idle', branch: 'b', items: [], transcript: [], costUsd: 0, thinking: false }, on() {}, off() {}, addTodo(t: string) { sent = t; } } as any;
+    const { lastFrame, stdin, unmount } = render(<App repoRoot={repo4.root} baseBranch="main" initialThread={fakeThread} />);
+    try {
+      stdin.write('helo world');
+      await tick();
+      for (let i = 0; i < 7; i++) {
+        stdin.write(LEFT);
+        await tick();
+      }
+      stdin.write('l');
+      await tick();
+      assert.match(boxText(lastFrame()!), /> hello world/);
+      stdin.write('\u001B[F'); // End
+      await tick();
+      stdin.write('\\');
+      await tick();
+      stdin.write('\r'); // backslash + Enter -> newline, not send
+      await tick();
+      stdin.write('line two');
+      await tick();
+      assert.equal(sent, undefined);
+      assert.match(boxText(lastFrame()!), /> hello world\n {2}line two/);
+      stdin.write('\r');
+      await tick();
+      assert.equal(sent, 'hello world\nline two');
+    } finally {
+      unmount();
+      repo4.cleanup();
+    }
+  });
+
+  test('↑/↓ recall history, restore the draft, and history survives a relaunch', async () => {
+    const repo5 = makeRepo();
+    const sent: string[] = [];
+    const mk = () => ({ state: { slug: 'x', status: 'idle', branch: 'b', items: [], transcript: [], costUsd: 0, thinking: false }, on() {}, off() {}, addTodo(t: string) { sent.push(t); } }) as any;
+    let app = render(<App repoRoot={repo5.root} baseBranch="main" initialThread={mk()} />);
+    try {
+      for (const msg of ['first message', 'second message']) {
+        app.stdin.write(msg);
+        await tick();
+        app.stdin.write('\r');
+        await tick();
+      }
+      app.stdin.write('draft');
+      await tick();
+      app.stdin.write(UP);
+      await tick();
+      assert.match(boxText(app.lastFrame()!), /> second message/);
+      app.stdin.write(UP);
+      await tick();
+      assert.match(boxText(app.lastFrame()!), /> first message/);
+      app.stdin.write(DOWN);
+      await tick();
+      app.stdin.write(DOWN);
+      await tick();
+      assert.match(boxText(app.lastFrame()!), /> draft/, 'stepping past the newest restores the draft');
+      app.unmount();
+      app = render(<App repoRoot={repo5.root} baseBranch="main" initialThread={mk()} />);
+      await tick();
+      app.stdin.write(UP);
+      await tick();
+      assert.match(boxText(app.lastFrame()!), /> second message/, 'history persisted to disk');
+    } finally {
+      app.unmount();
+      repo5.cleanup();
+    }
+  });
+});
+
+describe('thread naming', () => {
+  const run = async (props: { nameThread: (t: string) => Promise<string | null>; nameTimeoutMs?: number }, message: string) => {
+    const repo6 = makeRepo();
+    const createdWith: string[] = [];
+    let thread: Thread | undefined;
+    const app = render(
+      <App
+        repoRoot={repo6.root}
+        baseBranch="main"
+        {...props}
+        createThread={async (title) => {
+          createdWith.push(title);
+          return (thread = await Thread.create(repo6.root, title, 'main', { claudePath: FAKE_CLAUDE }));
+        }}
+      />,
+    );
+    return { repo6, createdWith, app, get thread() { return thread; } };
+  };
+
+  test('the worktree waits for the AI name, which also titles the first todo', async () => {
+    let release!: (name: string) => void;
+    const ctx = await run({ nameThread: () => new Promise((r) => (release = r)) }, '');
+    try {
+      ctx.app.stdin.write('the login endpoint needs rate limiting per IP and per account');
+      await tick();
+      ctx.app.stdin.write('\r');
+      await tick();
+      assert.match(ctx.app.lastFrame()!, /Naming thread…/);
+      assert.deepEqual(ctx.createdWith, [], 'no worktree before the name arrives');
+      release('Add login rate limiting');
+      await waitFor(() => !!ctx.thread, 3000, 'thread');
+      assert.deepEqual(ctx.createdWith, ['Add login rate limiting']);
+      assert.equal(ctx.thread!.state.branch, 'harness/add-login-rate-limiting');
+      assert.equal(ctx.thread!.state.items[0]!.title, 'Add login rate limiting');
+      assert.equal(ctx.thread!.state.items[0]!.text, 'the login endpoint needs rate limiting per IP and per account');
+      await tick();
+      assert.match(ctx.app.lastFrame()!, /│ Add login rate limiting/);
+    } finally {
+      await ctx.thread?.stop();
+      ctx.app.unmount();
+      ctx.repo6.cleanup();
+    }
+  });
+
+  test('falls back to the first words if naming fails or times out', async () => {
+    for (const nameThread of [async () => null, () => new Promise<string | null>(() => {})]) {
+      const ctx = await run({ nameThread, nameTimeoutMs: 100 }, '');
+      try {
+        ctx.app.stdin.write('fix the flaky upload test');
+        await tick();
+        ctx.app.stdin.write('\r');
+        await waitFor(() => !!ctx.thread, 3000, 'thread');
+        assert.deepEqual(ctx.createdWith, ['fix the flaky upload test']);
+        assert.equal(ctx.thread!.state.items[0]!.title, undefined);
+      } finally {
+        await ctx.thread?.stop();
+        ctx.app.unmount();
+        ctx.repo6.cleanup();
+      }
+    }
+  });
+});
+
+describe('question panel', () => {
+  test('shows the question in place of the input; ↓ + Enter answers', async () => {
+    const repo7 = makeRepo();
+    const t = await Thread.create(repo7.root, 'questions', 'main', { claudePath: FAKE_CLAUDE });
+    const { lastFrame, stdin, unmount } = render(<App repoRoot={repo7.root} baseBranch="main" initialThread={t} />);
+    try {
+      t.addTodo('ask');
+      await waitFor(() => !!t.state.question, 3000, 'question');
+      await tick();
+      const frame = lastFrame()!;
+      assert.match(frame, /☐ Store/);
+      assert.match(frame, /Which store\?/);
+      assert.match(frame, /❯ 1\. Redis/);
+      assert.match(frame, /Shared, survives restarts/);
+      assert.match(frame, /3\. Type something else…/);
+      assert.match(frame, /→ questions · QUESTION/);
+      assert.match(frame, /\? question/, 'sidebar shows the thread is waiting on a question');
+      stdin.write('\u001B[B');
+      await tick();
+      assert.match(lastFrame()!, /❯ 2\. Memory/);
+      stdin.write('\r');
+      await waitFor(() => t.state.items[0]?.status === 'done', 3000, 'answered');
+      assert.ok(t.state.transcript.some((e) => e.text === 'answers: {"Which store?":"Memory"}'));
+      await tick();
+      assert.match(lastFrame()!, /> .*Add a todo/, 'input box is back');
+    } finally {
+      await t.stop();
+      unmount();
+      repo7.cleanup();
+    }
+  });
+
+  test('"Type something else" takes a free-text answer', async () => {
+    const repo8 = makeRepo();
+    const t = await Thread.create(repo8.root, 'freetext', 'main', { claudePath: FAKE_CLAUDE });
+    const { stdin, unmount } = render(<App repoRoot={repo8.root} baseBranch="main" initialThread={t} />);
+    try {
+      t.addTodo('ask');
+      await waitFor(() => !!t.state.question, 3000, 'question');
+      await tick();
+      stdin.write('\u001B[A'); // wraps to the last row: Type something else…
+      await tick();
+      stdin.write('\r');
+      await tick();
+      stdin.write('sqlite');
+      await tick();
+      stdin.write('\r');
+      await waitFor(() => t.state.items[0]?.status === 'done', 3000, 'answered');
+      assert.ok(t.state.transcript.some((e) => e.text === 'answers: {"Which store?":"sqlite"}'));
+    } finally {
+      await t.stop();
+      unmount();
+      repo8.cleanup();
+    }
+  });
+});
+
+describe('questionKey', async () => {
+  const { questionKey, initialQuestionUi } = await import('../src/ui/question.ts');
+  const qs = [
+    { question: 'Pick colors', options: [{ label: 'Red' }, { label: 'Green' }, { label: 'Blue' }], multiSelect: true },
+    { question: 'Size?', options: [{ label: 'S' }, { label: 'L' }] },
+  ];
+  test('multi-select toggles with Space/digits, Enter moves to the next question, digits answer single-select', () => {
+    let ui = initialQuestionUi();
+    let a = questionKey(ui, qs, ' ', {}, 40);
+    assert.equal(a.type, 'update');
+    ui = (a as any).state;
+    a = questionKey(ui, qs, '3', {}, 40);
+    ui = (a as any).state;
+    assert.deepEqual(ui.checked, [0, 2]);
+    a = questionKey(ui, qs, '', { return: true }, 40);
+    ui = (a as any).state;
+    assert.equal(ui.index, 1);
+    assert.deepEqual(ui.answers, { 'Pick colors': 'Red, Blue' });
+    a = questionKey(ui, qs, '2', {}, 40);
+    assert.deepEqual(a, { type: 'done', answers: { 'Pick colors': 'Red, Blue', 'Size?': 'L' } });
+  });
+  test('Ctrl-X declines', () => {
+    assert.deepEqual(questionKey(initialQuestionUi(), qs, 'x', { ctrl: true }, 40), { type: 'decline' });
+  });
+});
