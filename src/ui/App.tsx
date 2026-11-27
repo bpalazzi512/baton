@@ -1,6 +1,7 @@
 import { Box, Text, useApp, useInput } from 'ink';
 import { basename } from 'node:path';
 import { useEffect, useReducer, useRef, useState, type ReactElement } from 'react';
+import { copyToClipboard } from '../clipboard.ts';
 import { appendHistory, loadHistory } from '../history.ts';
 import type { DiscardPreview, MergePreview } from '../finish.ts';
 import { ThreadManager } from '../manager.ts';
@@ -297,6 +298,8 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [quitting, setQuitting] = useState(false);
+  // Full-width mode: hide the sidebar so a terminal selection of the transcript doesn't pick up sidebar rows.
+  const [hideSidebar, setHideSidebar] = useState(false);
   /** Selected sidebar row: a thread id, or null for Master. What you see is where you type. */
   const [selectedId, setSelectedId] = useState<string | null>(initialThread?.state.id ?? null);
   const [selectedTodoId, setSelectedTodoId] = useState<string | undefined>();
@@ -426,6 +429,19 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
     }
   };
 
+  const toggleSidebar = () => {
+    setHideSidebar((h) => !h);
+  };
+
+  /** Copy the selected thread's last Claude reply, as the raw markdown it sent (no wrapping or bullets). */
+  const copyLastReply = () => {
+    const last = s ? [...s.transcript].reverse().find((e) => e.kind === 'assistant') : undefined;
+    if (!last) return setNotice(thread ? 'No reply from Claude to copy yet' : 'Select a thread to copy from');
+    void copyToClipboard(last.text).then((how) =>
+      how ? setNotice(`Copied Claude's last reply (${last.text.length} chars)`) : setError("Couldn't reach the clipboard"),
+    );
+  };
+
   const quit = async () => {
     setQuitting(true);
     try {
@@ -484,6 +500,8 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
       else if (ch === 'i') thread?.interrupt();
       else if (ch === 'r') thread?.retrySetup();
       else if (ch === 's') thread?.skipSetup();
+      else if (ch === 'c') copyLastReply();
+      else if (ch === 'f') toggleSidebar();
       else if (ch === 'q') void quit();
       return;
     }
@@ -496,6 +514,8 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
       else if (ch === 'm') openConfirm('merge');
       else if (ch === 'x') openConfirm('discard');
       else if (ch === 'i') thread?.interrupt();
+      else if (ch === 'c') copyLastReply();
+      else if (ch === 'f') toggleSidebar();
       else if (ch === 'q') void quit();
       return;
     }
@@ -543,8 +563,8 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
       ? questionPanelLines(pendingQuestion.questions, questionUi, inputTextWidth(size.cols), focus === 'input')
       : null;
   const { cols, rows, tooSmall, sidebarWidth, bodyHeight, transcriptWidth, inputLines } = panel
-    ? computeLayout(size.cols, size.rows, panel.length, panel.length)
-    : computeLayout(size.cols, size.rows, inputVisual.length);
+    ? computeLayout(size.cols, size.rows, panel.length, panel.length, hideSidebar)
+    : computeLayout(size.cols, size.rows, inputVisual.length, undefined, hideSidebar);
   const target = confirm
     ? `${confirm.title} · ${confirm.kind === 'merge' ? 'MERGE' : 'DISCARD'}`
     : !thread
@@ -589,9 +609,9 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
     : error ?? notice ?? (focus === 'threads'
       ? s?.status === 'setup-failed'
         ? 'r retry setup · s skip setup · ↑/↓ thread · Enter type · q quit'
-        : '↑/↓ thread · Enter type · m merge · x discard · n next · → todos · i interrupt · q quit'
+        : '↑/↓ thread · Enter type · m merge · x discard · n next · → todos · i interrupt · c copy reply · f full width · q quit'
       : focus === 'todos'
-        ? '↑/↓ todo · Space expand · ← threads · Enter type · m merge · x discard'
+        ? '↑/↓ todo · Space expand · ← threads · Enter type · m merge · x discard · c copy reply · f full width'
         : pendingQuestion
           ? questionUi.typing
             ? 'Enter answer · Esc back to options'

@@ -242,6 +242,12 @@ describe('computeLayout', () => {
     assert.equal(computeLayout(60, 24).sidebarWidth, 0);
     assert.equal(computeLayout(60, 24).transcriptWidth, 58);
   });
+  test('full-width mode hides the sidebar at any size', async () => {
+    const { computeLayout } = await import('../src/ui/layout.ts');
+    const l = computeLayout(120, 40, 1, undefined, true);
+    assert.equal(l.sidebarWidth, 0);
+    assert.equal(l.transcriptWidth, 118);
+  });
   test('too small', async () => {
     const { computeLayout } = await import('../src/ui/layout.ts');
     assert.equal(computeLayout(39, 30).tooSmall, true);
@@ -714,4 +720,30 @@ describe('finishing threads in the UI', () => {
       await ctx.done();
     }
   });
+});
+
+test('f toggles full-width mode; c copies only with a thread selected', async () => {
+  const { lastFrame, stdin, unmount } = render(<App repoRoot={repo.root} baseBranch="main" />);
+  try {
+    assert.match(lastFrame()!, /›◆ Master/, 'sidebar shown');
+    stdin.write('\u001B');
+    await tick();
+    stdin.write('f');
+    await tick();
+    assert.doesNotMatch(lastFrame()!, /›◆ Master/, 'sidebar hidden');
+    assert.match(lastFrame()!, /baton .*· Master/, 'header summarises the selection instead');
+    stdin.write('c');
+    await tick();
+    assert.match(lastFrame()!, /Select a thread to copy from/);
+    stdin.write('f');
+    await tick();
+    assert.match(lastFrame()!, /›◆ Master/, 'sidebar back');
+  } finally {
+    unmount();
+  }
+});
+
+test('osc52 encodes the text for the terminal clipboard', async () => {
+  const { osc52 } = await import('../src/clipboard.ts');
+  assert.equal(osc52('hi ✓'), `\x1b]52;c;${Buffer.from('hi ✓').toString('base64')}\x07`);
 });

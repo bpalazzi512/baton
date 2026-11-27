@@ -53,6 +53,8 @@ BATON_MODEL=haiku baton     # cheaper model while trying it out
 | Thread list | `m` | Merge: shows a confirmation; `y` squash-merges into main |
 | Thread list | `x` | Discard: shows a confirmation; `y` deletes the worktree and branch |
 | Thread list | `i` | Interrupt the current turn |
+| Thread list | `c` | Copy Claude's last reply (raw markdown) to the clipboard |
+| Thread list | `f` | Full width: hide the sidebar so you can select transcript text cleanly |
 | Anywhere | Ctrl-C | Quit |
 
 ### Merging

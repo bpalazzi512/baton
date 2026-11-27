@@ -34,7 +34,7 @@ export function maxInputLines(rows: number): number {
  * Size every region from the terminal size. Total height is rows - 1: header (1) + body + input box
  * (wrapped lines + 2 borders) + status line (1), leaving the last row free so the frame never scrolls.
  */
-export function computeLayout(cols: number, rows: number, inputLineCount = 1, inputCap?: number): ScreenLayout {
+export function computeLayout(cols: number, rows: number, inputLineCount = 1, inputCap?: number, hideSidebar = false): ScreenLayout {
   const c = cols || DEFAULT_COLS;
   const r = rows || DEFAULT_ROWS;
   // Question panels may grow taller than typed input, but always leave the transcript a few rows.
@@ -42,7 +42,8 @@ export function computeLayout(cols: number, rows: number, inputLineCount = 1, in
   const inputLines = Math.min(Math.max(1, inputLineCount), cap);
   const tooSmall = c < MIN_COLS || r < MIN_ROWS;
   // Sidebar: 34 wide on normal terminals, about a third of the width on smaller ones, hidden below 70 columns.
-  const sidebarWidth = c < 70 ? 0 : Math.min(34, Math.max(24, Math.floor(c * 0.34)));
+  // It can also be hidden on purpose (full-width mode), so selecting transcript text doesn't pick up sidebar rows.
+  const sidebarWidth = hideSidebar || c < 70 ? 0 : Math.min(34, Math.max(24, Math.floor(c * 0.34)));
   const bodyHeight = Math.max(3, r - 5 - inputLines);
   // Transcript box has 1 column of padding on each side.
   const transcriptWidth = Math.max(10, c - sidebarWidth - 2);
