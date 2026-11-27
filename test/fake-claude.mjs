@@ -13,6 +13,7 @@ import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 
 const argv = process.argv.slice(2);
 if (process.env.FAKE_CLAUDE_ARGV_LOG) appendFileSync(process.env.FAKE_CLAUDE_ARGV_LOG, JSON.stringify(argv) + '\n');
@@ -36,7 +37,21 @@ async function runTurn(text) {
   out({ type: 'system', subtype: 'init', cwd: process.cwd(), model: 'fake', permissionMode: flag('--permission-mode') });
   out({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: { five_hour: { utilization: 0.12 }, seven_day: { utilization: 0.03 } } } });
   const [cmd, ...rest] = text.trim().split(/\s+/);
-  if (cmd === 'write') {
+  if (text.includes('rebase --continue')) {
+    // The harness's conflict-resolution request: resolve every listed file and finish the rebase,
+    // unless FAKE_CLAUDE_NO_RESOLVE is set (to test the unresolved path).
+    if (!process.env.FAKE_CLAUDE_NO_RESOLVE) {
+      const files = text.split('\n').filter((l) => l.startsWith('- ')).map((l) => l.slice(2));
+      for (const f of files) writeFileSync(join(process.cwd(), f), 'resolved\n');
+      const g = (...args) => execFileSync('git', args, { cwd: process.cwd(), env: { ...process.env, GIT_EDITOR: 'true' }, stdio: 'pipe' });
+      g('add', ...files);
+      g('-c', 'core.editor=true', 'rebase', '--continue');
+      out({ type: 'assistant', message: { content: [{ type: 'text', text: `resolved ${files.join(', ')}` }] } });
+    } else {
+      out({ type: 'assistant', message: { content: [{ type: 'text', text: 'I could not resolve it' }] } });
+    }
+    result('success', 'conflict turn');
+  } else if (cmd === 'write') {
     const [file, ...content] = rest;
     const id = 'toolu_' + randomUUID();
     const path = join(process.cwd(), file);

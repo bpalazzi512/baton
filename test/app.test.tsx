@@ -5,7 +5,7 @@ import { ThreadManager } from '../src/manager.ts';
 import { Thread } from '../src/thread.ts';
 import { App, layoutTodos, layoutTranscript } from '../src/ui/App.tsx';
 import { lineText, renderMarkdown } from '../src/ui/markdown.ts';
-import { FAKE_CLAUDE, makeRepo, waitFor } from './helpers.ts';
+import { FAKE_CLAUDE, gitOut, makeRepo, waitFor } from './helpers.ts';
 
 let repo: ReturnType<typeof makeRepo>;
 before(() => {
@@ -46,7 +46,7 @@ test('typing on Master starts a thread; selecting it targets it; Tab cycles mode
     // Esc to the thread list, ↓ to the thread, Enter to type to it.
     stdin.write('\u001B');
     await tick();
-    assert.match(lastFrame()!, /↑\/↓ thread · → todos/);
+    assert.match(lastFrame()!, /↑\/↓ thread · Enter type · m merge/);
     stdin.write('\u001B[B');
     await tick();
     stdin.write('\r');
@@ -620,6 +620,96 @@ describe('many threads', () => {
       assert.match(ctx.app.lastFrame()!, /r retry setup · s skip setup/);
       ctx.app.stdin.write('s');
       await waitFor(() => ctx.manager.threads[0]!.state.items[0]!.status === 'done', 5000, 'ran');
+    } finally {
+      await ctx.done();
+    }
+  });
+});
+
+describe('finishing threads in the UI', () => {
+  const ESC = '\u001B';
+  const DOWN = '\u001B[B';
+  const mk = () => {
+    const r = makeRepo();
+    const manager = new ThreadManager({
+      repoRoot: r.root,
+      baseBranch: 'main',
+      config: {},
+      createThread: (title) => Thread.create(r.root, title, 'main', { claudePath: FAKE_CLAUDE }),
+      nameThread: async () => 'Add greeting',
+    });
+    const app = render(<App repoRoot={r.root} baseBranch="main" manager={manager} />);
+    return { r, manager, app, done: async () => { await manager.stopAll(); app.unmount(); r.cleanup(); } };
+  };
+  const start = async (ctx: ReturnType<typeof mk>, text: string) => {
+    ctx.app.stdin.write(text);
+    await tick();
+    ctx.app.stdin.write('\r');
+    await waitFor(() => ctx.manager.threads[0]?.state.items[0]?.status === 'done', 5000, 'done');
+    ctx.app.stdin.write(ESC);
+    await tick();
+    ctx.app.stdin.write(DOWN);
+    await tick();
+  };
+
+  test('m shows the merge panel; any other key cancels; y merges and the thread leaves the list', async () => {
+    const ctx = mk();
+    try {
+      await start(ctx, 'write hello.txt hi');
+      ctx.app.stdin.write('m');
+      await waitFor(() => /y merge · any other key cancels/.test(ctx.app.lastFrame()!), 3000, 'panel');
+      let frame = ctx.app.lastFrame()!;
+      assert.match(frame, /⇢ Merge "Add greeting" into main/);
+      assert.match(frame, /harness\/add-greeting · 1 commit → 1 squashed commit · 1 file \+1 −0/);
+      assert.match(frame, /Commit message/);
+      assert.match(frame, /hello\.txt/);
+      assert.match(frame, /→ Add greeting · MERGE/);
+      ctx.app.stdin.write('n'); // anything but y cancels
+      await tick();
+      assert.doesNotMatch(ctx.app.lastFrame()!, /⇢ Merge/);
+      assert.equal(ctx.manager.threads.length, 1, 'still there');
+      ctx.app.stdin.write('m');
+      await waitFor(() => /y merge/.test(ctx.app.lastFrame()!), 3000, 'panel again');
+      ctx.app.stdin.write('y');
+      await waitFor(() => ctx.manager.threads.length === 0, 5000, 'merged');
+      await tick();
+      frame = ctx.app.lastFrame()!;
+      assert.match(frame, /Merged "Add greeting" into main as [0-9a-f]+/);
+      assert.match(frame, /›◆ Master/, 'selection moves to Master');
+      assert.equal(gitOut(ctx.r.root, 'log', '-1', '--format=%s'), 'Add greeting');
+    } finally {
+      await ctx.done();
+    }
+  });
+
+  test('a blocked merge explains why, and y does nothing', async () => {
+    const ctx = mk();
+    try {
+      await start(ctx, 'echo nothing to write');
+      ctx.app.stdin.write('m');
+      await waitFor(() => /Can't merge yet/.test(ctx.app.lastFrame()!), 3000, 'blocked');
+      assert.match(ctx.app.lastFrame()!, /✗ There is nothing to merge/);
+      ctx.app.stdin.write('y');
+      await tick();
+      assert.equal(ctx.manager.threads.length, 1, 'y did not merge');
+      assert.doesNotMatch(ctx.app.lastFrame()!, /⇢ Merge/, 'any key closes it');
+    } finally {
+      await ctx.done();
+    }
+  });
+
+  test('x then y discards the thread', async () => {
+    const ctx = mk();
+    try {
+      await start(ctx, 'write junk.txt x');
+      ctx.app.stdin.write('x');
+      await waitFor(() => /y discard/.test(ctx.app.lastFrame()!), 3000, 'panel');
+      assert.match(ctx.app.lastFrame()!, /✗ Discard "Add greeting"\?/);
+      assert.match(ctx.app.lastFrame()!.replace(/\s*│\n│\s*/g, ' '), /with 1 unmerged commit \(1 file \+1 −0\)/);
+      ctx.app.stdin.write('y');
+      await waitFor(() => ctx.manager.threads.length === 0, 5000, 'discarded');
+      await tick();
+      assert.match(ctx.app.lastFrame()!, /Discarded "Add greeting"/);
     } finally {
       await ctx.done();
     }

@@ -2,7 +2,9 @@ import { Box, Text, useApp, useInput } from 'ink';
 import { basename } from 'node:path';
 import { useEffect, useReducer, useRef, useState, type ReactElement } from 'react';
 import { appendHistory, loadHistory } from '../history.ts';
+import type { DiscardPreview, MergePreview } from '../finish.ts';
 import { ThreadManager } from '../manager.ts';
+import { discardPanelLines, mergePanelLines } from './confirm.ts';
 import { kindMark, needsYou, Thread, type ItemStatus, type QueueItem, type ThreadSessionOptions, type ThreadState, type TranscriptEntry } from '../thread.ts';
 import { applyKey, cursorPosition, navigateHistory, wrapWithOffsets, type EditorState, type HistoryNav } from './editor.ts';
 import { initialQuestionUi, questionKey, questionPanelLines, type QuestionUiState } from './question.ts';
@@ -21,7 +23,7 @@ export interface AppProps {
   /**
    * Names a new thread from its first message (an AI summary). The worktree and branch are created only
    * after the name arrives, since a worktree can't be renamed once Claude is running in it.
-   * Defaults to sessionOpts.titler. (Milestone 3: the master supplies this name instead.)
+   * Defaults to sessionOpts.titler. (Once the master exists, it supplies this name instead.)
    */
   nameThread?: (text: string) => Promise<string | null>;
   /** Give up on naming after this long and fall back to the first words. */
@@ -248,7 +250,7 @@ function SideRow({ glyph, glyphColor, name, label, labelColor, width, selected, 
 function masterLines(manager: ThreadManager, width: number): StyledLine[] {
   const out: StyledLine[] = [];
   out.push([{ text: '◆ Master', bold: true, color: 'blue' }]);
-  out.push(...wrapSegs([{ text: 'The master agent arrives in milestone 3: it will route each idea into a new thread or an existing one. For now, anything you type here starts a new thread.', dim: true }], width));
+  out.push(...wrapSegs([{ text: 'The master agent comes in a later milestone: it will route each idea into a new thread or an existing one. For now, anything you type here starts a new thread.', dim: true }], width));
   out.push([]);
   const threads = manager.ordered();
   if (!threads.length && !manager.pending.length) {
@@ -300,6 +302,12 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
   const [selectedTodoId, setSelectedTodoId] = useState<string | undefined>();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [questionUi, setQuestionUi] = useState<QuestionUiState>(initialQuestionUi);
+  /** Merge/discard confirmation for a thread: replaces the input box until you press y or anything else. */
+  const [confirm, setConfirm] = useState<
+    | { kind: 'merge'; threadId: string; title: string; preview?: MergePreview; running?: boolean }
+    | { kind: 'discard'; threadId: string; title: string; preview?: DiscardPreview; running?: boolean }
+    | null
+  >(null);
 
   const thread = manager.get(selectedId);
   const s = thread?.state;
@@ -308,16 +316,19 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
 
   useEffect(() => {
     const onError = (msg: string) => setError(msg);
+    const onNotice = (msg: string) => setNotice(msg);
     // A thread started needing you: ring the terminal bell once.
     const onAttention = () => {
       if (process.stdout.isTTY) process.stdout.write('\x07');
     };
     manager.on('change', rerender);
     manager.on('error', onError);
+    manager.on('notice', onNotice);
     manager.on('attention', onAttention);
     return () => {
       manager.off('change', rerender);
       manager.off('error', onError);
+      manager.off('notice', onNotice);
       manager.off('attention', onAttention);
     };
   }, [manager]);
@@ -377,6 +388,44 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
     });
   };
 
+  const openConfirm = (kind: 'merge' | 'discard') => {
+    if (!thread) return setNotice(kind === 'merge' ? 'Select a thread to merge' : 'Select a thread to discard');
+    const t = thread;
+    const id = t.state.id;
+    setConfirm({ kind, threadId: id, title: t.state.title } as any);
+    const load = kind === 'merge' ? manager.previewMerge(t) : manager.previewDiscard(t);
+    load
+      .then((preview: any) => setConfirm((c) => (c && c.threadId === id && c.kind === kind ? ({ ...c, preview } as any) : c)))
+      .catch((err: any) => {
+        setConfirm(null);
+        setError(`Couldn't check the branch: ${err.message}`);
+      });
+  };
+
+  const runConfirm = () => {
+    if (!confirm?.preview || confirm.running) return;
+    const t = manager.get(confirm.threadId);
+    if (!t) return setConfirm(null);
+    setConfirm({ ...confirm, running: true } as any);
+    if (confirm.kind === 'merge') {
+      void manager.merge(t).then((res) => {
+        setConfirm(null);
+        if (res.type === 'merged') {
+          setSelectedId(null);
+          setFocus('threads');
+        } else if (res.type === 'error') {
+          setError(res.message);
+        }
+      });
+    } else {
+      void manager.discard(t).then(() => {
+        setConfirm(null);
+        setSelectedId(null);
+        setFocus('threads');
+      });
+    }
+  };
+
   const quit = async () => {
     setQuitting(true);
     try {
@@ -415,12 +464,23 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
       return;
     }
     setNotice(null);
+    if (confirm) {
+      // y confirms; any other key cancels. Nothing is done while it's already running.
+      if (confirm.running) return;
+      const blocked = confirm.kind === 'merge' && !!confirm.preview?.blockers.length;
+      if (ch === 'y' && confirm.preview && !blocked) runConfirm();
+      else if (confirm.preview || key.escape) setConfirm(null);
+      return;
+    }
+    setError(null);
     if (focus === 'threads') {
       if (key.upArrow || ch === 'k') moveThread(-1);
       else if (key.downArrow || ch === 'j') moveThread(1);
       else if (key.rightArrow || ch === 'l') enterTodos();
       else if (key.return || key.escape || ch === '/') setFocus('input');
       else if (ch === 'n') nextNeedingYou();
+      else if (ch === 'm') openConfirm('merge');
+      else if (ch === 'x') openConfirm('discard');
       else if (ch === 'i') thread?.interrupt();
       else if (ch === 'r') thread?.retrySetup();
       else if (ch === 's') thread?.skipSetup();
@@ -433,6 +493,8 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
       else if (ch === ' ' || ch === 'e') toggleExpanded();
       else if (key.leftArrow || ch === 'h' || key.escape) setFocus('threads');
       else if (key.return || ch === '/') setFocus('input');
+      else if (ch === 'm') openConfirm('merge');
+      else if (ch === 'x') openConfirm('discard');
       else if (ch === 'i') thread?.interrupt();
       else if (ch === 'q') void quit();
       return;
@@ -473,18 +535,26 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
   const inputWrapWidth = inputTextWidth(size.cols) - 1;
   const inputVisual = wrapWithOffsets(input, inputWrapWidth);
   const caret = cursorPosition(inputVisual, editorRef.current.cursor);
-  const panel = pendingQuestion ? questionPanelLines(pendingQuestion.questions, questionUi, inputTextWidth(size.cols), focus === 'input') : null;
+  const panel = confirm
+    ? confirm.kind === 'merge'
+      ? mergePanelLines(confirm.preview, confirm.title, inputTextWidth(size.cols), !!confirm.running)
+      : discardPanelLines(confirm.preview, confirm.title, inputTextWidth(size.cols), !!confirm.running)
+    : pendingQuestion
+      ? questionPanelLines(pendingQuestion.questions, questionUi, inputTextWidth(size.cols), focus === 'input')
+      : null;
   const { cols, rows, tooSmall, sidebarWidth, bodyHeight, transcriptWidth, inputLines } = panel
     ? computeLayout(size.cols, size.rows, panel.length, panel.length)
     : computeLayout(size.cols, size.rows, inputVisual.length);
-  const target = !thread
+  const target = confirm
+    ? `${confirm.title} · ${confirm.kind === 'merge' ? 'MERGE' : 'DISCARD'}`
+    : !thread
     ? 'new thread'
     : pendingQuestion
       ? `${s!.slug} · QUESTION`
       : awaitingReply
         ? `${s!.slug} · REPLY`
         : `${s!.slug} · ${modeLabel[mode]}`;
-  const inputColor = !thread ? 'blue' : pendingQuestion || awaitingReply ? 'yellow' : modeColor[mode];
+  const inputColor = confirm ? (confirm.kind === 'merge' ? 'yellow' : 'red') : !thread ? 'blue' : pendingQuestion || awaitingReply ? 'yellow' : modeColor[mode];
 
   if (tooSmall) {
     return (
@@ -514,12 +584,14 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
       : mode === 'now' ? 'Redirect the thread now…' : mode === 'followup' ? 'Add a follow-up…' : 'Add a todo…';
   const help = quitting
     ? 'Stopping threads…'
+    : confirm
+      ? confirm.running ? 'Working…' : 'y confirms · any other key cancels'
     : error ?? notice ?? (focus === 'threads'
       ? s?.status === 'setup-failed'
         ? 'r retry setup · s skip setup · ↑/↓ thread · Enter type · q quit'
-        : '↑/↓ thread · → todos · Enter type · n next · i interrupt · q quit'
+        : '↑/↓ thread · Enter type · m merge · x discard · n next · → todos · i interrupt · q quit'
       : focus === 'todos'
-        ? '↑/↓ todo · Space expand · ← threads · Enter type · i interrupt'
+        ? '↑/↓ todo · Space expand · ← threads · Enter type · m merge · x discard'
         : pendingQuestion
           ? questionUi.typing
             ? 'Enter answer · Esc back to options'
@@ -612,7 +684,7 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
           ))}
         </Box>
       </Box>
-      <Box borderStyle="round" borderColor={focus === 'input' ? inputColor : 'gray'} paddingX={1} flexDirection="column" height={inputLines + 2}>
+      <Box borderStyle="round" borderColor={focus === 'input' || confirm ? inputColor : 'gray'} paddingX={1} flexDirection="column" height={inputLines + 2}>
         {panel ? panel.slice(0, inputLines).map((segs, i) => <SegLine key={i} segs={segs} />) : shownRows.map((vl, i) => {
           const row = top + i;
           const lineStr = input.slice(vl.start, vl.end);

@@ -124,11 +124,10 @@ For debugging or steering a thread by hand, `t` opens its session as a real, int
   - warnings: the root checkout isn't on `main`, or has uncommitted changes that overlap the thread's files
   
   Only `y` proceeds. Any other key (Esc, `n`, Enter) cancels. If the thread isn't idle, `m` refuses and says why, with no option to force it.
-  1. In the worktree, commit anything uncommitted, then `git rebase main`.
-  2. On a conflict, the thread becomes `conflict` and the harness sends the session "resolve the rebase conflicts with main, then stop". When it finishes, it returns to `idle` and you press `m` again, which shows the confirmation again with the updated diffstat.
-  3. `git reset --soft main && git commit -m "<title>\n\n<todo list>"`, giving one commit on top of `main`.
-  4. In the repo root, `git merge --ff-only harness/<slug>`. If the root isn't on `main`, or its uncommitted changes would be touched, stop and tell you; never force it.
-  5. Remove the worktree and branch, and stop the session.
+  1. In the worktree, commit anything uncommitted, then squash the branch into one commit (`git reset --soft <merge-base>` + commit with the thread title and its done todos as the message).
+  2. `git rebase main`. Squashing first means a conflict only has to be resolved once, not once per checkpoint. On a conflict, the thread gets a follow-up asking Claude to resolve it and run `git rebase --continue` (the one time it may run rebase). Afterwards the harness checks the rebase finished: if so the thread is back to review and you press `m` again (fresh diffstat); if not, it needs you (`● conflict`). Checkpoint commits are skipped while a rebase is in progress.
+  3. In the repo root, `git merge --ff-only harness/<slug>`, so main gets exactly that one commit. Blocked up front (never forced) if the root isn't on `main`, or its uncommitted changes overlap the files the merge touches.
+  4. Stop the session, remove the worktree (`--force`, for copied files like `.env`) and delete the branch, and drop the thread from the list.
 - **Integration check (part of `m`):** before the confirmation panel opens, the harness asks the master: "Thread X is about to merge. Here is its goal, todos and diffstat, plus its linked threads and what merged recently. Does its work need connecting to anything before it lands?" The master can read the code (it has `Read`/`Grep`/`Glob` at the repo root and the thread's worktree path), then answers with `integration_verdict`:
   - **Not needed:** the panel shows "Integration: none needed" with the master's one-line reason, and `y` merges as usual.
   - **Needed:** the panel shows the reason and the proposed integration todos (e.g. "Point the settings page at the new `/api/prefs` endpoint, replacing the mock"). The default action becomes `i`: sync the thread with `main` (so the other side's merged code is present), add the integration todos to the front of its queue, and let it run. When it's idle again, `m` re-runs the check and shows the panel again. `y` is still available but relabeled "merge without integration", so skipping is a deliberate choice.
@@ -188,10 +187,11 @@ For debugging or steering a thread by hand, `t` opens its session as a real, int
 0. ~~**Spike**~~ done. See `spike/FINDINGS.md`.
 1. ~~**One thread end to end:**~~ done. Worktree, SessionRunner, todo/follow-up queue, checkpoint commits, minimal Ink view. Run with `bin/harness` inside a repo.
 2. ~~**Many threads:**~~ done. Thread list with a Master row (typing there starts a new thread; the selected row is where you type), ↑/↓ threads and → / ← into todos, a running-thread cap with fair queueing, the needs-you flag (sidebar badge, header count, bell, `n`), non-blocking thread creation, and worktree setup (`.harness.json`, `setting-up`, `r`/`s`, one-time hint).
-3. **Master:** MCP server, MasterRunner, routing input through the master. (Moved ahead of persistence so the ideas → master → threads flow is usable sooner.)
-4. **Persistence and handoff:** state.json, paused-on-relaunch, `--resume`, and the `t` terminal handoff, which reuses the same resume path.
-5. **Review and merge:** `d` / `o`, the companion editor extension, the merge confirmation panel, the squash-merge pipeline, the conflict loop, cleanup.
-6. **Propagation and integration:** the master's post-merge sync decision, `sync_thread`, `link_threads`, and the integration check inside `m`.
+3. ~~**Finish threads:**~~ done. `m` → merge confirmation panel (commit message, todos with unfinished ones flagged, diffstat, warnings/blockers) → `y` squashes, rebases onto the base branch (conflicts go back to the thread, then `m` again), fast-forwards the base in the main checkout, removes the worktree and branch. `x` → discard confirmation → removes them without merging. The master's integration check and post-merge syncing stay in milestone 7.
+4. **Master:** MCP server, MasterRunner, routing input through the master. (Moved ahead of persistence so the ideas → master → threads flow is usable sooner.)
+5. **Persistence and handoff:** state.json, paused-on-relaunch, `--resume`, and the `t` terminal handoff, which reuses the same resume path.
+6. **Review:** `d` / `o`, the companion editor extension.
+7. **Propagation and integration:** the master's post-merge sync decision, `sync_thread`, `link_threads`, and the integration check inside `m`.
 
 ## Out of V0
 Multiple repos, pushing or opening PRs, sandboxing beyond worktrees, threads creating their own sub-threads, cost and usage tracking, searching transcripts.

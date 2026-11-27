@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { relative } from 'node:path';
-import { commitAll, createWorktree } from './git.ts';
+import { commitAll, createWorktree, rebaseInProgress } from './git.ts';
 import { slugify } from './paths.ts';
 import { SessionRunner, type ResultEvent, type SessionOptions, type StreamEvent } from './session.ts';
 import { needsTitle, type Titler } from './titles.ts';
@@ -26,7 +26,7 @@ export interface QueueItem {
   commit?: string | null;
 }
 
-export type ThreadStatus = 'running' | 'idle' | 'stopped' | 'error' | 'setting-up' | 'setup-failed';
+export type ThreadStatus = 'running' | 'idle' | 'stopped' | 'error' | 'setting-up' | 'setup-failed' | 'merging';
 
 /** Limits how many threads run turns at once. Waiting threads get a slot in the order they asked. */
 export interface SlotPool {
@@ -37,10 +37,11 @@ export interface SlotPool {
 }
 
 /** Why a thread is waiting on you, or null if it isn't. Running, queued and rate-limited threads never are. */
-export type NeedsYouReason = 'question' | 'review' | 'turn failed' | 'interrupted' | 'setup failed';
+export type NeedsYouReason = 'question' | 'review' | 'turn failed' | 'interrupted' | 'setup failed' | 'conflict';
 
 export function needsYou(state: ThreadState): NeedsYouReason | null {
   if (state.question || state.awaitingReply) return 'question';
+  if (state.merge?.phase === 'unresolved' && state.status !== 'running') return 'conflict';
   switch (state.status) {
     case 'setup-failed':
       return 'setup failed';
@@ -95,6 +96,8 @@ export interface ThreadState {
   setupError?: string;
   /** When the thread was created (ms), for stable ordering. */
   createdAt: number;
+  /** A merge hit conflicts: the thread is resolving them, or they're still unresolved. */
+  merge?: { phase: 'resolving' | 'unresolved'; files: string[] };
 }
 
 export interface QuestionOption {
@@ -366,6 +369,8 @@ export class Thread extends EventEmitter<ThreadEvents> {
 
   private afterUserInput(): void {
     this.state.awaitingReply = false;
+    // Unresolved conflicts + a new message from you = keep resolving; re-check the rebase afterwards.
+    if (this.state.merge?.phase === 'unresolved') this.state.merge = { ...this.state.merge, phase: 'resolving' };
     // New input un-sticks a stopped/errored thread.
     if (this.state.status === 'stopped' || this.state.status === 'error') this.state.status = 'idle';
     this.changed();
@@ -476,7 +481,10 @@ export class Thread extends EventEmitter<ThreadEvents> {
       if (item) {
         this.committing = true;
         try {
-          item.commit = await commitAll(this.state.worktreePath, `${item.kind}: ${item.text.split('\n')[0]!.slice(0, 72)}`);
+          // Never checkpoint in the middle of a merge's rebase: that would commit half-resolved state.
+          item.commit = (await rebaseInProgress(this.state.worktreePath))
+            ? null
+            : await commitAll(this.state.worktreePath, `${item.kind}: ${(item.title ?? item.text).split('\n')[0]!.slice(0, 72)}`);
           this.log('harness', item.commit ? `✓ checkpoint ${item.commit}` : '✓ done (no changes)');
           item.status = 'done';
         } catch (err: any) {
@@ -575,6 +583,58 @@ export class Thread extends EventEmitter<ThreadEvents> {
     this.log('harness', 'Setup skipped; starting without it');
     this.changed();
     this.pump();
+  }
+
+  /** The harness is running git for a merge; nothing else may run meanwhile. */
+  beginMerging(): boolean {
+    if (this.state.status !== 'idle' && this.state.status !== 'stopped' && this.state.status !== 'error') return false;
+    this.state.status = 'merging';
+    this.changed();
+    return true;
+  }
+
+  /** Merge finished or was abandoned without conflicts: back to idle. */
+  endMerging(): void {
+    if (this.state.status !== 'merging') return;
+    this.state.status = 'idle';
+    this.changed();
+  }
+
+  /**
+   * The merge's rebase onto the base branch hit conflicts. Ask Claude to resolve them in this worktree and
+   * finish the rebase; afterwards the manager checks the result, and you press m again to review and merge.
+   */
+  resolveConflicts(files: string[], base: string): void {
+    this.state.merge = { phase: 'resolving', files };
+    this.state.status = 'idle';
+    const text = [
+      `The harness is merging this thread into ${base}. It squashed your work into one commit and ran \`git rebase ${base}\`, which stopped on conflicts in:`,
+      ...files.map((f) => `- ${f}`),
+      'Resolve the conflicts so both sides\' intent is kept (look at what changed on the base branch, don\'t just take your side),',
+      'then `git add` the files and run `GIT_EDITOR=true git rebase --continue` until the rebase completes.',
+      'This is the one case where you may run git rebase commands. Do not abort the rebase, and do not commit anything else.',
+      'End with a short summary of how you resolved each conflict.',
+    ].join('\n');
+    const item: QueueItem = { id: randomUUID(), kind: 'followup', text, status: 'pending', title: 'Resolve merge conflicts' };
+    const firstPending = this.state.items.findIndex((i) => i.status === 'pending');
+    if (firstPending === -1) this.state.items.push(item);
+    else this.state.items.splice(firstPending, 0, item);
+    this.log('harness', `Merge stopped on conflicts in ${files.length} file${files.length === 1 ? '' : 's'}; asking Claude to resolve them.`);
+    this.changed();
+    this.pump();
+  }
+
+  /** Called by the manager after the conflict-resolution turn, once it has checked the rebase. */
+  conflictsChecked(resolved: boolean): void {
+    if (!this.state.merge) return;
+    if (resolved) {
+      this.state.merge = undefined;
+      this.log('harness', 'Conflicts resolved and the branch is rebased. Press m to review and merge again.');
+    } else {
+      this.state.merge = { ...this.state.merge, phase: 'unresolved' };
+      this.log('error', 'The rebase is still unfinished. Send a message to have Claude keep going, or x to discard the thread.');
+    }
+    this.changed();
   }
 
   /** Add a harness message to the transcript (hints, notices). */

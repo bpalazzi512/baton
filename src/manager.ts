@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { loadRepoConfig, type RepoConfig } from './config.ts';
 import { repoDataDir } from './paths.ts';
 import { suggestSetup } from './setup.ts';
+import { executeMerge, previewDiscard, previewMerge, removeThreadFiles, type DiscardPreview, type MergePreview, type MergeResult } from './finish.ts';
+import { rebaseInProgress } from './git.ts';
 import { needsYou, Thread, type SlotPool, type ThreadSessionOptions } from './thread.ts';
 
 export const DEFAULT_MAX_RUNNING = 5;
@@ -36,6 +38,8 @@ export interface ManagerOptions {
 export interface ManagerEvents {
   change: [];
   error: [string];
+  /** Something finished that's worth a line in the status bar. */
+  notice: [string];
   /** A thread just started needing you (for the bell). */
   attention: [Thread];
 }
@@ -196,7 +200,64 @@ export class ThreadManager extends EventEmitter<ManagerEvents> implements SlotPo
     );
   }
 
+  // ---- finishing threads ----
+
+  previewMerge(thread: Thread): Promise<MergePreview> {
+    return previewMerge(thread, this.opts.repoRoot);
+  }
+
+  /** Squash-merge into the base branch; on success the thread's worktree and branch are removed. */
+  async merge(thread: Thread): Promise<MergeResult> {
+    const res = await executeMerge(thread, this.opts.repoRoot);
+    if (res.type === 'merged') {
+      await removeThreadFiles(thread, this.opts.repoRoot);
+      this.remove(thread);
+      this.emit('notice', `Merged "${thread.state.title}" into ${thread.state.baseBranch} as ${res.sha}`);
+    } else if (res.type === 'conflict') {
+      this.emit('notice', `"${thread.state.title}" has merge conflicts; Claude is resolving them`);
+    }
+    this.emit('change');
+    return res;
+  }
+
+  previewDiscard(thread: Thread): Promise<DiscardPreview> {
+    return previewDiscard(thread, this.opts.repoRoot);
+  }
+
+  /** Stop the thread and delete its worktree and branch without merging. */
+  async discard(thread: Thread): Promise<void> {
+    await removeThreadFiles(thread, this.opts.repoRoot);
+    this.remove(thread);
+    this.emit('notice', `Discarded "${thread.state.title}" (worktree and branch deleted)`);
+  }
+
+  private remove(thread: Thread): void {
+    const i = this.threads.indexOf(thread);
+    if (i !== -1) this.threads.splice(i, 1);
+    this.running.delete(thread);
+    this.waiting = this.waiting.filter((t) => t !== thread);
+    this.lastReasons.delete(thread);
+    thread.removeAllListeners('change');
+    this.emit('change');
+    // Its slot (if any) is free now.
+    for (const t of [...this.waiting]) if (this.running.size < this.maxRunning) t.pump();
+  }
+
+  /** After the conflict-resolution turn ends, check whether the rebase actually finished. */
+  private checking = new Set<Thread>();
+  private checkConflictResolution(thread: Thread): void {
+    const s = thread.state;
+    if (s.merge?.phase !== 'resolving' || s.status === 'running' || this.checking.has(thread)) return;
+    if (s.items.some((i) => i.status === 'pending' || i.status === 'active')) return;
+    this.checking.add(thread);
+    void rebaseInProgress(s.worktreePath)
+      .then((inProgress) => thread.conflictsChecked(!inProgress))
+      .catch(() => thread.conflictsChecked(false))
+      .finally(() => this.checking.delete(thread));
+  }
+
   private onThreadChange(thread: Thread): void {
+    this.checkConflictResolution(thread);
     const reason = needsYou(thread.state);
     const before = this.lastReasons.get(thread) ?? null;
     this.lastReasons.set(thread, reason);

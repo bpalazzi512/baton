@@ -69,3 +69,65 @@ export async function commitAll(cwd: string, message: string): Promise<string | 
   await git(cwd, ['commit', '-q', '--no-verify', '-m', message]);
   return git(cwd, ['rev-parse', '--short', 'HEAD']);
 }
+
+// ---- merging / cleanup ----
+
+export interface DiffStat {
+  files: number;
+  insertions: number;
+  deletions: number;
+  /** `git diff --stat` lines, one per file (without the summary line). */
+  lines: string[];
+}
+
+/** Changes on `branch` since it left `base` (three-dot), as a diffstat. */
+export async function diffStat(root: string, base: string, branch: string, width = 60): Promise<DiffStat> {
+  const out = await git(root, ['diff', `--stat=${width}`, `${base}...${branch}`]);
+  const all = out.split('\n').filter(Boolean);
+  const summary = all.length ? all[all.length - 1]! : '';
+  const num = (re: RegExp) => Number(re.exec(summary)?.[1] ?? 0);
+  return {
+    files: num(/(\d+) files? changed/),
+    insertions: num(/(\d+) insertions?/),
+    deletions: num(/(\d+) deletions?/),
+    lines: all.slice(0, -1).map((l) => l.trimEnd()),
+  };
+}
+
+export async function changedFiles(root: string, base: string, branch: string): Promise<string[]> {
+  const out = await git(root, ['diff', '--name-only', `${base}...${branch}`]);
+  return out.split('\n').filter(Boolean);
+}
+
+export async function currentBranch(cwd: string): Promise<string> {
+  return git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
+}
+
+/** Paths with uncommitted changes (tracked or untracked) in a checkout. */
+export async function dirtyFiles(cwd: string): Promise<string[]> {
+  const out = await git(cwd, ['status', '--porcelain', '--untracked-files=all']);
+  return out
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => l.slice(3).replace(/^.* -> /, ''));
+}
+
+export async function rebaseInProgress(worktree: string): Promise<boolean> {
+  const dir = await git(worktree, ['rev-parse', '--git-dir']);
+  const abs = (p: string) => (p.startsWith('/') ? p : join(worktree, p));
+  return existsSync(join(abs(dir), 'rebase-merge')) || existsSync(join(abs(dir), 'rebase-apply'));
+}
+
+export async function conflictedFiles(worktree: string): Promise<string[]> {
+  const out = await git(worktree, ['diff', '--name-only', '--diff-filter=U']);
+  return out.split('\n').filter(Boolean);
+}
+
+/** Remove a worktree even if it has untracked files (e.g. a copied .env). */
+export async function removeWorktree(root: string, path: string): Promise<void> {
+  await git(root, ['worktree', 'remove', '--force', path]);
+}
+
+export async function deleteBranch(root: string, branch: string): Promise<void> {
+  await git(root, ['branch', '-D', branch]);
+}

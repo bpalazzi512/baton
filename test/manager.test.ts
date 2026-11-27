@@ -180,3 +180,97 @@ test('config: JSONC comments and trailing commas; globs', () => {
     repo.cleanup();
   }
 });
+
+describe('finishing threads', () => {
+  const mkThread = async (m: ThreadManager, root: string, title: string) =>
+    m.adopt(await Thread.create(root, title, 'main', { claudePath: FAKE_CLAUDE }));
+
+  test('merge: squashes into one commit on main, then removes the worktree, branch and thread', async () => {
+    const { repo, m } = setup();
+    const t = await mkThread(m, repo.root, 'Add greeting');
+    t.addTodo('write a.txt hello');
+    t.addTodo('write b.txt world');
+    await waitFor(() => settled(t), 5000, 'done');
+    const p = await m.previewMerge(t);
+    assert.deepEqual(p.blockers, []);
+    assert.equal(p.stat.files, 2);
+    assert.equal(p.commitsAhead, 2);
+    assert.equal(p.commitMessage, 'Add greeting\n\n- write a.txt hello\n- write b.txt world');
+    const res = await m.merge(t);
+    assert.equal(res.type, 'merged');
+    assert.equal(readFileSync(join(repo.root, 'a.txt'), 'utf8'), 'hello\n', 'main checkout has the work');
+    assert.deepEqual(gitOut(repo.root, 'log', '--format=%s', '-2').split('\n'), ['Add greeting', 'init'], 'one squashed commit');
+    assert.equal(existsSync(t.state.worktreePath), false, 'worktree removed');
+    assert.equal(gitOut(repo.root, 'branch', '--list', 'harness/*'), '', 'branch deleted');
+    assert.equal(m.threads.length, 0, 'thread removed from the list');
+  });
+
+  test('merge is blocked while running, with nothing to merge, off main, or with overlapping local edits', async () => {
+    const { repo, m } = setup();
+    const t = await mkThread(m, repo.root, 'Blocked');
+    assert.match((await m.previewMerge(t)).blockers.join(' '), /nothing to merge/);
+    t.addTodo('slow');
+    await waitFor(() => t.state.status === 'running', 3000, 'running');
+    assert.match((await m.previewMerge(t)).blockers.join(' '), /running a turn/);
+    t.interrupt();
+    await waitFor(() => t.state.status === 'stopped', 3000, 'stopped');
+    writeFileSync(join(t.state.worktreePath, 'c.txt'), 'thread\n');
+    writeFileSync(join(repo.root, 'c.txt'), 'local edit\n');
+    assert.match((await m.previewMerge(t)).blockers.join(' '), /uncommitted changes to files this merge touches: c\.txt/);
+    gitOut(repo.root, 'switch', '-q', '-c', 'other');
+    assert.match((await m.previewMerge(t)).blockers.join(' '), /on "other", not "main"/);
+    assert.equal((await m.merge(t)).type, 'error');
+    assert.equal(m.threads.length, 1, 'nothing was removed');
+  });
+
+  test('conflicts go back to the thread; once it resolves them, m merges cleanly', async () => {
+    const { repo, m } = setup();
+    const t = await mkThread(m, repo.root, 'Conflicting');
+    t.addTodo('write shared.txt from-thread');
+    await waitFor(() => settled(t), 5000, 'done');
+    writeFileSync(join(repo.root, 'shared.txt'), 'from-main\n');
+    gitOut(repo.root, 'add', 'shared.txt');
+    gitOut(repo.root, 'commit', '-q', '-m', 'main edits shared');
+    const res = await m.merge(t);
+    assert.deepEqual(res, { type: 'conflict', files: ['shared.txt'] });
+    assert.equal(m.threads.length, 1);
+    await waitFor(() => !t.state.merge && t.state.status === 'idle', 5000, 'resolved');
+    assert.equal(needsYou(t.state), 'review', 'back to review: press m again');
+    const again = await m.merge(t);
+    assert.equal(again.type, 'merged');
+    assert.equal(readFileSync(join(repo.root, 'shared.txt'), 'utf8'), 'resolved\n');
+  });
+
+  test('unresolved conflicts flag the thread', async () => {
+    process.env.FAKE_CLAUDE_NO_RESOLVE = '1';
+    try {
+      const { repo, m } = setup();
+      const t = await mkThread(m, repo.root, 'Stuck');
+      t.addTodo('write shared.txt from-thread');
+      await waitFor(() => settled(t), 5000, 'done');
+      writeFileSync(join(repo.root, 'shared.txt'), 'from-main\n');
+      gitOut(repo.root, 'add', 'shared.txt');
+      gitOut(repo.root, 'commit', '-q', '-m', 'main edits shared');
+      await m.merge(t);
+      await waitFor(() => t.state.merge?.phase === 'unresolved', 5000, 'unresolved');
+      assert.equal(needsYou(t.state), 'conflict');
+      assert.match((await m.previewMerge(t)).blockers.join(' '), /conflicts are not resolved/);
+    } finally {
+      delete process.env.FAKE_CLAUDE_NO_RESOLVE;
+    }
+  });
+
+  test('discard deletes the worktree and branch without touching main', async () => {
+    const { repo, m } = setup();
+    const t = await mkThread(m, repo.root, 'Throwaway');
+    t.addTodo('write junk.txt x');
+    await waitFor(() => settled(t), 5000, 'done');
+    const p = await m.previewDiscard(t);
+    assert.equal(p.commitsAhead, 1);
+    await m.discard(t);
+    assert.equal(existsSync(t.state.worktreePath), false);
+    assert.equal(gitOut(repo.root, 'branch', '--list', 'harness/*'), '');
+    assert.equal(existsSync(join(repo.root, 'junk.txt')), false);
+    assert.equal(m.threads.length, 0);
+  });
+});
