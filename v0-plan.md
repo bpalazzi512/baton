@@ -193,6 +193,9 @@ For debugging or steering a thread by hand, `t` opens its session as a real, int
 6. **Review:** `d` / `o`, the companion editor extension.
 7. **Propagation and integration:** the master's post-merge sync decision, `sync_thread`, `link_threads`, and the integration check inside `m`.
 
+## Backlog (not yet scheduled)
+- [ ] **Always-visible "how to run it" per thread.** Each thread keeps its current running/verify instructions (where it lives: `cd <worktree>`, branch, and the commands to run or test the work) somewhere you can always see them, instead of scrolling the transcript for the last time Claude explained it. Options: a section just below the selected thread in the sidebar, or a panel toggled with a key. Open question: where the instructions come from (ask the thread to keep a short "how to run" note up to date after each todo, or extract it from its latest reply).
+
 ## Out of V0
 Multiple repos, pushing or opening PRs, sandboxing beyond worktrees, threads creating their own sub-threads, cost and usage tracking, searching transcripts.
 
