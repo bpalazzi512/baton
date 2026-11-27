@@ -12,6 +12,10 @@ const ENTER_ALT_SCREEN = '\x1b[?1049h';
 const LEAVE_ALT_SCREEN = '\x1b[?1049l';
 const CLEAR_SCREEN = '\x1b[2J\x1b[3J\x1b[H';
 const SHOW_CURSOR = '\x1b[?25h';
+// Report mouse buttons and the wheel (SGR encoding). Without this, terminals turn the wheel into ↑/↓
+// in the alternate screen, which moved input history and the thread list instead of the transcript.
+const MOUSE_ON = '\x1b[?1000h\x1b[?1006h';
+const MOUSE_OFF = '\x1b[?1006l\x1b[?1000l';
 
 /**
  * Run full-screen in the terminal's alternate buffer (like vim/htop): the UI owns the whole window,
@@ -20,7 +24,8 @@ const SHOW_CURSOR = '\x1b[?25h';
 function enterAlternateScreen(): () => void {
   const out = process.stdout;
   if (!out.isTTY || process.env.BATON_NO_ALT_SCREEN) return () => {};
-  out.write(ENTER_ALT_SCREEN + CLEAR_SCREEN);
+  const mouse = !process.env.BATON_NO_MOUSE;
+  out.write(ENTER_ALT_SCREEN + CLEAR_SCREEN + (mouse ? MOUSE_ON : ''));
   // Resizing (including zooming in/out) reflows the terminal; wipe the old frame so none of it is left
   // behind. Registered before Ink's own resize handler, so Ink redraws onto a clean screen.
   const onResize = () => out.write(CLEAR_SCREEN);
@@ -30,7 +35,7 @@ function enterAlternateScreen(): () => void {
     if (restored) return;
     restored = true;
     out.off('resize', onResize);
-    out.write(SHOW_CURSOR + LEAVE_ALT_SCREEN);
+    out.write((mouse ? MOUSE_OFF : '') + SHOW_CURSOR + LEAVE_ALT_SCREEN);
   };
   // Always give the terminal back, even on a crash or a kill.
   process.on('exit', restore);

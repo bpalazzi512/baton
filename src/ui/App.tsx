@@ -95,19 +95,67 @@ function renderEntryCached(e: TranscriptEntry, width: number): StyledLine[] {
   return lines;
 }
 
-/** Turn transcript entries into styled lines wrapped to `width`, keeping only the last `height`. */
-export function layoutTranscript(entries: TranscriptEntry[], width: number, height: number): Line[] {
+/** Styled lines wrapped to `width`, laying out entries from the end until at least `need` lines exist. */
+function transcriptLines(entries: TranscriptEntry[], width: number, need: number): Line[] {
   const out: Line[] = [];
   const w = Math.max(10, width);
   // Walk backwards so long transcripts stay cheap.
-  for (let i = entries.length - 1; i >= 0 && out.length < height; i--) {
+  for (let i = entries.length - 1; i >= 0 && out.length < need; i--) {
     const e = entries[i]!;
     const lines: Line[] = renderEntryCached(e, w).map((segs) => ({ segs }));
     // Like Claude Code: a blank line before each message and tool call. Status lines attach to what precedes them.
     if (i > 0 && e.kind !== 'harness' && e.kind !== 'error') lines.unshift({ segs: [] });
     out.unshift(...lines);
   }
-  return out.slice(-height);
+  return out;
+}
+
+/** Turn transcript entries into styled lines wrapped to `width`, keeping only the last `height`. */
+export function layoutTranscript(entries: TranscriptEntry[], width: number, height: number): Line[] {
+  return transcriptLines(entries, width, height).slice(-height);
+}
+
+export interface TranscriptView {
+  lines: Line[];
+  /** Total laid-out lines (only computed when scrolled up; 0 otherwise). */
+  total: number;
+  /** The scroll offset actually used, clamped so the top of the transcript can't scroll off. */
+  scroll: number;
+  /** Lines hidden below the view. */
+  below: number;
+}
+
+/**
+ * A `height`-line window onto the transcript, `scroll` lines up from the bottom. When scrolled up,
+ * the last row becomes a "↓ N more" marker so it's clear you're not looking at the live tail.
+ */
+export function transcriptView(entries: TranscriptEntry[], width: number, height: number, scroll: number): TranscriptView {
+  if (scroll <= 0) return { lines: layoutTranscript(entries, width, height), total: 0, scroll: 0, below: 0 };
+  const all = transcriptLines(entries, width, Infinity);
+  // Scrolled up, the marker takes the last row, so one more line of room is needed to reach the top.
+  const clamped = all.length <= height ? 0 : Math.min(scroll, all.length - height + 1);
+  if (clamped === 0) return { lines: all.slice(-height), total: all.length, scroll: 0, below: 0 };
+  const end = all.length - clamped;
+  const lines = all.slice(Math.max(0, end - height + 1), end);
+  lines.push({ segs: [{ text: `↓ ${clamped} more line${clamped === 1 ? '' : 's'} · scroll down or PgDn to return`, dim: true }] });
+  return { lines, total: all.length, scroll: clamped, below: clamped };
+}
+
+/** Lines scrolled per mouse-wheel notch. */
+const WHEEL_STEP = 3;
+
+/**
+ * A mouse-wheel event in SGR form (`ESC [ < button ; col ; row M`), as Ink hands it to useInput
+ * (leading ESC stripped). Returns -1 for up, 1 for down, 0 for any other mouse event, null if not a mouse event.
+ */
+export function wheelDirection(input: string): -1 | 0 | 1 | null {
+  const m = /^\x1b?\[<(\d+);\d+;\d+[Mm]$/.exec(input);
+  if (!m) return null;
+  const button = Number(m[1]);
+  // Wheel events have bit 6 set; the low two bits pick the direction. Modifier bits (4/8/16) are ignored.
+  if ((button & 64) === 0 || (button & 128) !== 0) return 0;
+  const dir = button & 3;
+  return dir === 0 ? -1 : dir === 1 ? 1 : 0;
 }
 
 export { lineText };
@@ -311,6 +359,20 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
     | { kind: 'discard'; threadId: string; title: string; preview?: DiscardPreview; running?: boolean }
     | null
   >(null);
+  /**
+   * How far the viewed thread's transcript is scrolled up from the live tail, in lines. `total` is the
+   * transcript's line count when last drawn, so new output arriving while scrolled up doesn't move the view.
+   */
+  const scrollRef = useRef({ id: selectedId, scroll: 0, total: 0, width: 0 });
+  const [, bumpScroll] = useReducer((x: number) => x + 1, 0);
+  // Switching threads always lands on the live tail.
+  if (scrollRef.current.id !== selectedId) scrollRef.current = { id: selectedId, scroll: 0, total: 0, width: 0 };
+  const scrollBy = (delta: number) => {
+    const next = Math.max(0, scrollRef.current.scroll + delta);
+    if (next === scrollRef.current.scroll) return;
+    scrollRef.current.scroll = next;
+    bumpScroll();
+  };
 
   const thread = manager.get(selectedId);
   const s = thread?.state;
@@ -462,6 +524,7 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
       appendHistory(repoRoot, text);
     }
     historyNav.current = { index: null, draft: '' };
+    scrollRef.current.scroll = 0;
     setError(null);
     if (!thread) {
       // Master row: start a new thread. Selection stays here so you can keep sending ideas.
@@ -477,6 +540,18 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
   useInput((ch, key) => {
     if (key.ctrl && ch === 'c') {
       void quit();
+      return;
+    }
+    // The mouse wheel scrolls the transcript, wherever focus is. Other mouse events (clicks) are ignored
+    // so their escape codes never reach the editor.
+    const wheel = wheelDirection(ch);
+    if (wheel !== null) {
+      if (wheel) scrollBy(-wheel * WHEEL_STEP);
+      return;
+    }
+    if (key.pageUp || key.pageDown) {
+      const page = Math.max(1, bodyHeight - 2);
+      scrollBy(key.pageUp ? page : -page);
       return;
     }
     setNotice(null);
@@ -590,9 +665,19 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
     );
   }
 
-  const mainLines: Line[] = s
-    ? layoutTranscript(s.transcript, transcriptWidth, bodyHeight)
-    : masterLines(manager, transcriptWidth).slice(0, bodyHeight).map((segs) => ({ segs }));
+  let mainLines: Line[];
+  if (s) {
+    const sc = scrollRef.current;
+    let view = transcriptView(s.transcript, transcriptWidth, bodyHeight, sc.scroll);
+    // Output arrived while scrolled up: shift by the same amount so the lines you're reading stay put.
+    if (sc.scroll > 0 && sc.width === transcriptWidth && sc.total > 0 && view.total > sc.total) {
+      view = transcriptView(s.transcript, transcriptWidth, bodyHeight, sc.scroll + view.total - sc.total);
+    }
+    Object.assign(sc, { scroll: view.scroll, total: view.total, width: transcriptWidth });
+    mainLines = view.lines;
+  } else {
+    mainLines = masterLines(manager, transcriptWidth).slice(0, bodyHeight).map((segs) => ({ segs }));
+  }
   // The box grows with the text up to a cap; past that it scrolls to keep the cursor's line in view.
   const top = Math.min(Math.max(0, inputVisual.length - inputLines), Math.max(0, caret.row - inputLines + 1));
   const shownRows = inputVisual.slice(top, top + inputLines);

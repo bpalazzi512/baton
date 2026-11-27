@@ -31,6 +31,7 @@ Run it inside any git repo:
 cd your-repo
 baton                       # or: /path/to/baton/bin/baton
 BATON_MODEL=haiku baton     # cheaper model while trying it out
+BATON_NO_MOUSE=1 baton      # leave the mouse to the terminal (native text selection; no wheel scrolling)
 ```
 
 - With **Master** selected, type a task and press Enter: it becomes a new thread (named by a short AI summary) on branch `baton/<name>`, in a worktree under `~/.baton/`.
@@ -54,7 +55,8 @@ BATON_MODEL=haiku baton     # cheaper model while trying it out
 | Thread list | `x` | Discard: shows a confirmation; `y` deletes the worktree and branch |
 | Thread list | `i` | Interrupt the current turn |
 | Thread list | `c` | Copy Claude's last reply (raw markdown) to the clipboard |
-| Thread list | `f` | Full width: hide the sidebar so you can select transcript text cleanly |
+| Thread list | `f` | Full width: hide the sidebar so you can select transcript text cleanly (baton captures the mouse for scrolling, so hold Option while dragging in iTerm2, or run with `BATON_NO_MOUSE=1`) |
+| Anywhere | Mouse wheel / PgUp PgDn | Scroll the selected thread's transcript (switching threads or sending jumps back to the bottom) |
 | Anywhere | Ctrl-C | Quit |
 
 ### Merging
