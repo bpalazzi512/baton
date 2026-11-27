@@ -100,6 +100,12 @@ export class ThreadManager extends EventEmitter<ManagerEvents> implements SlotPo
     return false;
   }
 
+  forceAcquire(thread: Thread): void {
+    const i = this.waiting.indexOf(thread);
+    if (i !== -1) this.waiting.splice(i, 1);
+    this.running.add(thread);
+  }
+
   release(thread: Thread): void {
     this.running.delete(thread);
     // Hand freed slots to waiting threads, oldest request first.

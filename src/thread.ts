@@ -31,6 +31,8 @@ export type ThreadStatus = 'running' | 'idle' | 'stopped' | 'error' | 'setting-u
 /** Limits how many threads run turns at once. Waiting threads get a slot in the order they asked. */
 export interface SlotPool {
   tryAcquire(thread: Thread): boolean;
+  /** Take a slot even if that goes over the cap (resuming after you answer a question). */
+  forceAcquire(thread: Thread): void;
   release(thread: Thread): void;
 }
 
@@ -317,6 +319,7 @@ export class Thread extends EventEmitter<ThreadEvents> {
     const q = this.state.question;
     if (!q) return;
     this.state.question = undefined;
+    this.reacquireSlot();
     this.session.respondToPermission(q.requestId, { allow: true, updatedInput: { ...q.input, answers } });
     for (const [question, answer] of Object.entries(answers)) this.log('user', `↳ ${question} → ${answer}`);
     this.changed();
@@ -327,6 +330,7 @@ export class Thread extends EventEmitter<ThreadEvents> {
     const q = this.state.question;
     if (!q) return;
     this.state.question = undefined;
+    this.reacquireSlot();
     this.session.respondToPermission(q.requestId, { allow: false, message: 'The user declined to answer. Continue with your best judgment and say what you assumed.' });
     this.log('harness', 'Question declined');
     this.changed();
@@ -342,6 +346,8 @@ export class Thread extends EventEmitter<ThreadEvents> {
       }));
       this.state.question = { requestId: req.requestId, input: req.input, questions };
       this.log('harness', `? Claude is asking: ${questions.map((q) => q.question).join(' / ')}`);
+      // Waiting on you uses no tokens, so give the running slot to someone else meanwhile.
+      this.releaseSlot();
       this.changed();
       return;
     }
@@ -507,6 +513,13 @@ export class Thread extends EventEmitter<ThreadEvents> {
     if (!(this.state.status === 'idle' && continueAfterInterrupt)) this.releaseSlot();
     this.changed();
     this.pump();
+  }
+
+  /** Resume after a question: take a slot back immediately, over the cap if need be, so your answer never queues. */
+  private reacquireSlot(): void {
+    if (!this.slots || this.holdsSlot) return;
+    this.slots.forceAcquire(this);
+    this.holdsSlot = true;
   }
 
   private releaseSlot(): void {

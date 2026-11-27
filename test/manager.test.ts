@@ -71,6 +71,25 @@ describe('ThreadManager', () => {
     assert.deepEqual(order, ['a:one', 'b:one', 'a:two'], 'b got the slot before a continued');
   });
 
+  test('a thread waiting on a question gives up its slot; answering resumes it right away', async () => {
+    const { repo, m } = setup({ maxRunning: 1 });
+    const a = m.adopt(await Thread.create(repo.root, 'asker', 'main', { claudePath: FAKE_CLAUDE }));
+    const b = m.adopt(await Thread.create(repo.root, 'worker', 'main', { claudePath: FAKE_CLAUDE }));
+    a.addTodo('ask');
+    b.addTodo('slow');
+    assert.equal(b.state.queued, true, 'b waits while a runs');
+    await waitFor(() => !!a.state.question, 3000, 'question');
+    await waitFor(() => b.state.status === 'running', 3000, 'b takes the freed slot');
+    assert.equal(m.runningCount, 1, 'the waiting question does not count');
+    a.answerQuestion({ 'Which store?': 'Redis' });
+    assert.equal(m.runningCount, 2, 'answering resumes immediately, briefly over the cap');
+    await waitFor(() => settled(a), 3000, 'a done');
+    assert.equal(m.runningCount, 1);
+    b.interrupt();
+    await waitFor(() => b.state.status === 'stopped', 3000, 'b stopped');
+    assert.equal(m.runningCount, 0);
+  });
+
   test('worktree setup copies files and runs commands before the first turn', async () => {
     const { repo, m } = setup({ config: { worktreeSetup: { copy: ['.env*'], run: ['echo ok > setup-ran.txt'] } } });
     writeFileSync(join(repo.root, '.env'), 'SECRET=1\n');
