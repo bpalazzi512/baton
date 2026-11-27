@@ -1,8 +1,9 @@
 import { Box, Text, useApp, useInput } from 'ink';
 import { basename } from 'node:path';
-import { useEffect, useReducer, useRef, useState } from 'react';
+import { useEffect, useReducer, useRef, useState, type ReactElement } from 'react';
 import { appendHistory, loadHistory } from '../history.ts';
-import { kindMark, Thread, type ItemStatus, type QueueItem, type ThreadSessionOptions, type TranscriptEntry } from '../thread.ts';
+import { ThreadManager } from '../manager.ts';
+import { kindMark, needsYou, Thread, type ItemStatus, type QueueItem, type ThreadSessionOptions, type ThreadState, type TranscriptEntry } from '../thread.ts';
 import { applyKey, cursorPosition, navigateHistory, wrapWithOffsets, type EditorState, type HistoryNav } from './editor.ts';
 import { initialQuestionUi, questionKey, questionPanelLines, type QuestionUiState } from './question.ts';
 import { computeLayout, inputTextWidth, MIN_COLS, MIN_ROWS, useTerminalSize } from './layout.ts';
@@ -12,17 +13,21 @@ export interface AppProps {
   repoRoot: string;
   baseBranch: string;
   sessionOpts?: ThreadSessionOptions;
-  /** Injected for tests; normally created from the first message. */
+  /** Use an existing manager (tests); otherwise one is created for this repo. */
+  manager?: ThreadManager;
+  /** Adopted and selected at start (tests). */
   initialThread?: Thread;
   createThread?: (title: string) => Promise<Thread>;
   /**
    * Names a new thread from its first message (an AI summary). The worktree and branch are created only
    * after the name arrives, since a worktree can't be renamed once Claude is running in it.
-   * Defaults to sessionOpts.titler. (Milestone 4: the master supplies this name instead.)
+   * Defaults to sessionOpts.titler. (Milestone 3: the master supplies this name instead.)
    */
   nameThread?: (text: string) => Promise<string | null>;
   /** Give up on naming after this long and fall back to the first words. */
   nameTimeoutMs?: number;
+  /** Max threads running a turn at once (default: repo config or 5). */
+  maxRunning?: number;
   onExit?: () => Promise<void> | void;
 }
 
@@ -30,7 +35,9 @@ type Mode = 'todo' | 'followup' | 'now';
 const nextMode: Record<Mode, Mode> = { todo: 'followup', followup: 'now', now: 'todo' };
 const modeLabel: Record<Mode, string> = { todo: 'TODO', followup: 'FOLLOW-UP', now: 'NOW' };
 const modeColor: Record<Mode, string> = { todo: 'cyan', followup: 'magenta', now: 'red' };
-type Focus = 'input' | 'nav';
+type Focus = 'input' | 'threads' | 'todos';
+
+const ATTENTION = '#ff9e3b';
 
 
 const itemGlyph: Record<ItemStatus, { glyph: string; color?: string }> = {
@@ -207,18 +214,70 @@ function SegLine({ segs }: { segs: StyledLine }) {
   );
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | null> {
-  return Promise.race([p, new Promise<null>((resolve) => setTimeout(() => resolve(null), ms))]);
-}
-
 function pct(x?: number): string {
   return typeof x === 'number' ? `${Math.round(x * 100)}%` : '–';
 }
 
-export function App({ repoRoot, baseBranch, sessionOpts, initialThread, createThread, nameThread, nameTimeoutMs = 15000, onExit }: AppProps) {
+/** Glyph and right-hand label for a thread's sidebar row. */
+export function threadBadge(state: ThreadState): { glyph: string; color?: string; label: string; labelColor?: string } {
+  const reason = needsYou(state);
+  if (reason) return { glyph: '●', color: ATTENTION, label: reason, labelColor: ATTENTION };
+  const done = state.items.filter((i) => i.status === 'done').length;
+  if (state.status === 'running') return { glyph: '▶', color: 'yellow', label: `${done}/${state.items.length}` };
+  if (state.status === 'setting-up') return { glyph: '⚙', color: 'cyan', label: 'setup' };
+  if (state.queued) return { glyph: '…', label: 'queued' };
+  return { glyph: '○', label: state.items.length ? `${done}/${state.items.length}` : '' };
+}
+
+/** A sidebar row: glyph + name on the left, a short status on the right, truncated to fit. */
+function SideRow({ glyph, glyphColor, name, label, labelColor, width, selected, active, dim }: {
+  glyph: string; glyphColor?: string; name: string; label: string; labelColor?: string; width: number; selected: boolean; active: boolean; dim?: boolean;
+}) {
+  const room = Math.max(4, width - 3 - (label ? label.length + 1 : 0));
+  const shown = name.length > room ? name.slice(0, room - 1) + '…' : name.padEnd(room);
+  return (
+    <Text wrap="truncate" inverse={selected && active} bold={selected && !active} dimColor={dim}>
+      {selected ? '›' : ' '}
+      <Text color={selected && active ? undefined : glyphColor}>{glyph}</Text> {shown}
+      {label ? <Text color={selected && active ? undefined : labelColor} dimColor={!labelColor}> {label}</Text> : null}
+    </Text>
+  );
+}
+
+/** What the main pane shows when the Master row is selected. */
+function masterLines(manager: ThreadManager, width: number): StyledLine[] {
+  const out: StyledLine[] = [];
+  out.push([{ text: '◆ Master', bold: true, color: 'blue' }]);
+  out.push(...wrapSegs([{ text: 'The master agent arrives in milestone 3: it will route each idea into a new thread or an existing one. For now, anything you type here starts a new thread.', dim: true }], width));
+  out.push([]);
+  const threads = manager.ordered();
+  if (!threads.length && !manager.pending.length) {
+    out.push([{ text: 'No threads yet. Describe a task below to start one.', dim: true }]);
+    return out;
+  }
+  out.push([{ text: 'Threads', bold: true }]);
+  for (const p of manager.pending) out.push([{ text: '  ⋯ ', dim: true }, { text: p.label, dim: true }, { text: `  ${p.stage}…`, dim: true }]);
+  for (const t of threads) {
+    const b = threadBadge(t.state);
+    const reason = needsYou(t.state);
+    out.push([
+      { text: `  ${b.glyph} `, color: b.color },
+      { text: t.state.title, bold: !!reason },
+      { text: `  ${reason ? `needs you: ${reason}` : t.state.queued ? 'queued' : t.state.status}`, color: reason ? ATTENTION : undefined, dim: !reason },
+    ]);
+  }
+  return out;
+}
+
+export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, initialThread, createThread, nameThread, nameTimeoutMs, maxRunning, onExit }: AppProps) {
   const { exit } = useApp();
   const size = useTerminalSize();
-  const [thread, setThread] = useState<Thread | undefined>(initialThread);
+  const managerRef = useRef<ThreadManager | null>(null);
+  if (!managerRef.current) {
+    managerRef.current = managerProp ?? new ThreadManager({ repoRoot, baseBranch, sessionOpts, createThread, nameThread, nameTimeoutMs, maxRunning });
+    if (initialThread) managerRef.current.adopt(initialThread);
+  }
+  const manager = managerRef.current;
   const [, rerender] = useReducer((x: number) => x + 1, 0);
   // Editor state lives in a ref so fast keystrokes between renders never act on stale text.
   const editorRef = useRef<EditorState>({ text: '', cursor: 0 });
@@ -233,67 +292,104 @@ export function App({ repoRoot, baseBranch, sessionOpts, initialThread, createTh
   const input = editorRef.current.text;
   const [mode, setMode] = useState<Mode>('todo');
   const [focus, setFocus] = useState<Focus>('input');
-  const [busy, setBusy] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<string | undefined>();
+  const [quitting, setQuitting] = useState(false);
+  /** Selected sidebar row: a thread id, or null for Master. What you see is where you type. */
+  const [selectedId, setSelectedId] = useState<string | null>(initialThread?.state.id ?? null);
+  const [selectedTodoId, setSelectedTodoId] = useState<string | undefined>();
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [questionUi, setQuestionUi] = useState<QuestionUiState>(initialQuestionUi);
-  const pendingQuestion = thread?.state.question;
-  const awaitingReply = !!thread?.state.awaitingReply;
-  // A new question: reset the panel, focus the input area, and ring the terminal bell once.
+
+  const thread = manager.get(selectedId);
+  const s = thread?.state;
+  const pendingQuestion = s?.question;
+  const awaitingReply = !!s?.awaitingReply;
+
+  useEffect(() => {
+    const onError = (msg: string) => setError(msg);
+    // A thread started needing you: ring the terminal bell once.
+    const onAttention = () => {
+      if (process.stdout.isTTY) process.stdout.write('\x07');
+    };
+    manager.on('change', rerender);
+    manager.on('error', onError);
+    manager.on('attention', onAttention);
+    return () => {
+      manager.off('change', rerender);
+      manager.off('error', onError);
+      manager.off('attention', onAttention);
+    };
+  }, [manager]);
+
+  // Reset the answer panel whenever the question or the viewed thread changes.
   useEffect(() => {
     setQuestionUi(initialQuestionUi());
-    if (pendingQuestion || awaitingReply) {
-      setFocus('input');
-      if (process.stdout.isTTY) process.stdout.write('\x07');
-    }
-  }, [pendingQuestion?.requestId, awaitingReply]);
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+  }, [selectedId, pendingQuestion?.requestId, awaitingReply]);
+  // Jump into the panel only when a question *arrives* on the thread you're already viewing.
+  // Browsing onto a thread that already has one doesn't grab focus (press Enter to answer).
+  const viewedRef = useRef<{ id: string | null; question?: string; reply: boolean }>({ id: selectedId, question: pendingQuestion?.requestId, reply: awaitingReply });
+  useEffect(() => {
+    const prev = viewedRef.current;
+    const sameThread = prev.id === selectedId;
+    const arrived = (pendingQuestion && pendingQuestion.requestId !== prev.question) || (awaitingReply && !prev.reply);
+    if (sameThread && arrived) setFocus('input');
+    viewedRef.current = { id: selectedId, question: pendingQuestion?.requestId, reply: awaitingReply };
+  }, [selectedId, pendingQuestion?.requestId, awaitingReply]);
 
-  const items = thread?.state.items ?? [];
-  const moveSelection = (delta: number) => {
+  const navIds: (string | null)[] = [null, ...manager.ordered().map((t) => t.state.id)];
+  const moveThread = (delta: number) => {
+    const idx = Math.max(0, navIds.indexOf(selectedId));
+    const next = navIds[Math.min(navIds.length - 1, Math.max(0, idx + delta))] ?? null;
+    if (next !== selectedId) {
+      setSelectedId(next);
+      setSelectedTodoId(undefined);
+    }
+  };
+  const nextNeedingYou = () => {
+    const flagged = manager.ordered().filter((t) => needsYou(t.state)).map((t) => t.state.id);
+    if (!flagged.length) return setNotice('Nothing needs you right now');
+    const after = flagged[(flagged.indexOf(selectedId ?? '') + 1) % flagged.length]!;
+    setSelectedId(after);
+    setSelectedTodoId(undefined);
+  };
+  const items = s?.items ?? [];
+  const enterTodos = () => {
     if (!items.length) return;
-    const idx = items.findIndex((i) => i.id === selectedId);
+    setFocus('todos');
+    if (!items.some((i) => i.id === selectedTodoId)) {
+      setSelectedTodoId((items.find((i) => i.status === 'active') ?? items[items.length - 1])?.id);
+    }
+  };
+  const moveTodo = (delta: number) => {
+    if (!items.length) return;
+    const idx = items.findIndex((i) => i.id === selectedTodoId);
     const next = idx === -1 ? items.length - 1 : Math.min(items.length - 1, Math.max(0, idx + delta));
-    setSelectedId(items[next]!.id);
+    setSelectedTodoId(items[next]!.id);
   };
   const toggleExpanded = () => {
-    if (!selectedId) return;
+    if (!selectedTodoId) return;
     setExpanded((prev) => {
       const next = new Set(prev);
-      if (next.has(selectedId)) next.delete(selectedId);
-      else next.add(selectedId);
+      if (next.has(selectedTodoId)) next.delete(selectedTodoId);
+      else next.add(selectedTodoId);
       return next;
     });
   };
-  const enterNav = () => {
-    setFocus('nav');
-    // Start on the running todo, else the last one.
-    if (!items.some((i) => i.id === selectedId)) {
-      setSelectedId((items.find((i) => i.status === 'active') ?? items[items.length - 1])?.id);
-    }
-  };
-
-  useEffect(() => {
-    if (!thread) return;
-    thread.on('change', rerender);
-    return () => {
-      thread.off('change', rerender);
-    };
-  }, [thread]);
 
   const quit = async () => {
-    setBusy('Stopping session…');
+    setQuitting(true);
     try {
-      await thread?.stop();
+      await manager.stopAll();
       await onExit?.();
     } finally {
       exit();
     }
   };
 
-  const submit = async (raw: string) => {
+  const submit = (raw: string) => {
     const text = raw.trim();
-    if (!text || busy) return;
+    if (!text) return;
     setEditor({ text: '', cursor: 0 });
     const history = historyRef.current!;
     if (history[history.length - 1] !== text) {
@@ -303,21 +399,9 @@ export function App({ repoRoot, baseBranch, sessionOpts, initialThread, createTh
     historyNav.current = { index: null, draft: '' };
     setError(null);
     if (!thread) {
-      setBusy('Naming thread…');
-      try {
-        const namer = nameThread ?? sessionOpts?.titler;
-        const name = namer ? await withTimeout(namer(text).catch(() => null), nameTimeoutMs) : null;
-        const title = name ?? text.split('\n')[0]!.slice(0, 60);
-        setBusy('Creating worktree…');
-        const t = createThread ? await createThread(title) : await Thread.create(repoRoot, title, baseBranch, sessionOpts);
-        setThread(t);
-        // The thread's AI name doubles as its first todo's title.
-        t.addTodo(text, { title: name ?? undefined });
-      } catch (err: any) {
-        setError(err.message);
-      } finally {
-        setBusy(null);
-      }
+      // Master row: start a new thread. Selection stays here so you can keep sending ideas.
+      manager.createFromMessage(text);
+      setNotice('Starting a new thread…');
       return;
     }
     if (mode === 'now') thread.sendNow(text);
@@ -330,32 +414,49 @@ export function App({ repoRoot, baseBranch, sessionOpts, initialThread, createTh
       void quit();
       return;
     }
-    if (focus === 'nav') {
-      if (key.return || ch === '/') setFocus('input');
-      else if (key.upArrow || ch === 'k') moveSelection(-1);
-      else if (key.downArrow || ch === 'j') moveSelection(1);
+    setNotice(null);
+    if (focus === 'threads') {
+      if (key.upArrow || ch === 'k') moveThread(-1);
+      else if (key.downArrow || ch === 'j') moveThread(1);
+      else if (key.rightArrow || ch === 'l') enterTodos();
+      else if (key.return || key.escape || ch === '/') setFocus('input');
+      else if (ch === 'n') nextNeedingYou();
+      else if (ch === 'i') thread?.interrupt();
+      else if (ch === 'r') thread?.retrySetup();
+      else if (ch === 's') thread?.skipSetup();
+      else if (ch === 'q') void quit();
+      return;
+    }
+    if (focus === 'todos') {
+      if (key.upArrow || ch === 'k') moveTodo(-1);
+      else if (key.downArrow || ch === 'j') moveTodo(1);
       else if (ch === ' ' || ch === 'e') toggleExpanded();
+      else if (key.leftArrow || ch === 'h' || key.escape) setFocus('threads');
+      else if (key.return || ch === '/') setFocus('input');
       else if (ch === 'i') thread?.interrupt();
       else if (ch === 'q') void quit();
       return;
     }
     if (pendingQuestion && thread) {
-      if (key.escape && !questionUi.typing) return enterNav();
+      if (key.escape && !questionUi.typing) return setFocus('threads');
       const qa = questionKey(questionUi, pendingQuestion.questions, ch, key, Math.max(4, inputTextWidth(size.cols) - 6));
       if (qa.type === 'update') setQuestionUi(qa.state);
       else if (qa.type === 'done') thread.answerQuestion(qa.answers);
       else if (qa.type === 'decline') thread.declineQuestion();
       return;
     }
-    if (key.escape) return enterNav();
-    if (key.tab) return setMode((m) => nextMode[m]);
+    if (key.escape) return setFocus('threads');
+    if (key.tab) {
+      if (thread) setMode((m) => nextMode[m]);
+      return;
+    }
     const action = applyKey(editorRef.current, ch, key, inputWrapWidth);
     switch (action.type) {
       case 'edit':
         setEditor(action.state);
         break;
       case 'submit':
-        void submit(action.text);
+        submit(action.text);
         break;
       case 'history': {
         const res = navigateHistory(historyRef.current!, historyNav.current, editorRef.current.text, action.direction);
@@ -376,7 +477,6 @@ export function App({ repoRoot, baseBranch, sessionOpts, initialThread, createTh
   const { cols, rows, tooSmall, sidebarWidth, bodyHeight, transcriptWidth, inputLines } = panel
     ? computeLayout(size.cols, size.rows, panel.length, panel.length)
     : computeLayout(size.cols, size.rows, inputVisual.length);
-  const s = thread?.state;
   const target = !thread
     ? 'new thread'
     : pendingQuestion
@@ -384,7 +484,7 @@ export function App({ repoRoot, baseBranch, sessionOpts, initialThread, createTh
       : awaitingReply
         ? `${s!.slug} · REPLY`
         : `${s!.slug} · ${modeLabel[mode]}`;
-  const inputColor = !thread ? 'gray' : pendingQuestion || awaitingReply ? 'yellow' : modeColor[mode];
+  const inputColor = !thread ? 'blue' : pendingQuestion || awaitingReply ? 'yellow' : modeColor[mode];
 
   if (tooSmall) {
     return (
@@ -400,77 +500,119 @@ export function App({ repoRoot, baseBranch, sessionOpts, initialThread, createTh
     );
   }
 
-  const lines = s ? layoutTranscript(s.transcript, transcriptWidth, bodyHeight) : [];
+  const mainLines: Line[] = s
+    ? layoutTranscript(s.transcript, transcriptWidth, bodyHeight)
+    : masterLines(manager, transcriptWidth).slice(0, bodyHeight).map((segs) => ({ segs }));
   // The box grows with the text up to a cap; past that it scrolls to keep the cursor's line in view.
   const top = Math.min(Math.max(0, inputVisual.length - inputLines), Math.max(0, caret.row - inputLines + 1));
   const shownRows = inputVisual.slice(top, top + inputLines);
   const hiddenBelow = inputVisual.length - (top + shownRows.length);
   const placeholder = !thread
-    ? 'Describe a task to start a thread…'
+    ? 'Describe a task to start a new thread…'
     : awaitingReply
       ? "Reply to Claude's question…"
       : mode === 'now' ? 'Redirect the thread now…' : mode === 'followup' ? 'Add a follow-up…' : 'Add a todo…';
-  const help = busy ?? error ?? (focus === 'input'
-    ? pendingQuestion
-      ? questionUi.typing
-        ? 'Enter answer · Esc back to options'
-        : `↑/↓ choose · Enter select · 1-9 pick${pendingQuestion.questions[questionUi.index]?.multiSelect ? ' · Space toggle' : ''} · Ctrl-X decline · Esc nav`
-      : mode === 'now'
-      ? 'Enter interrupts and sends now · Tab mode · Esc nav'
-      : 'Enter send · \\⏎ newline · ↑ history · Tab mode · Esc nav'
-    : 'nav: ↑/↓ todo · Space expand · Enter input · i interrupt · q quit');
-  const doneCount = s?.items.filter((i) => i.status === 'done').length ?? 0;
+  const help = quitting
+    ? 'Stopping threads…'
+    : error ?? notice ?? (focus === 'threads'
+      ? s?.status === 'setup-failed'
+        ? 'r retry setup · s skip setup · ↑/↓ thread · Enter type · q quit'
+        : '↑/↓ thread · → todos · Enter type · n next · i interrupt · q quit'
+      : focus === 'todos'
+        ? '↑/↓ todo · Space expand · ← threads · Enter type · i interrupt'
+        : pendingQuestion
+          ? questionUi.typing
+            ? 'Enter answer · Esc back to options'
+            : `↑/↓ choose · Enter select · 1-9 pick${pendingQuestion.questions[questionUi.index]?.multiSelect ? ' · Space toggle' : ''} · Ctrl-X decline · Esc threads`
+          : !thread
+            ? 'Enter starts a new thread · \\⏎ newline · ↑ history · Esc threads'
+            : mode === 'now'
+              ? 'Enter interrupts and sends now · Tab mode · Esc threads'
+              : 'Enter send · \\⏎ newline · ↑ history · Tab mode · Esc threads');
+
+  // ---- header ----
+  const all = manager.threads;
+  const totalCost = all.reduce((n, t) => n + t.state.costUsd, 0);
+  const rl = all.map((t) => t.state.rateLimit).filter(Boolean);
+  const fiveHour = rl.length ? Math.max(...rl.map((r) => r!.fiveHour ?? 0)) : undefined;
+  const sevenDay = rl.length ? Math.max(...rl.map((r) => r!.sevenDay ?? 0)) : undefined;
+  const needCount = manager.needsYouCount;
+
+  // ---- sidebar ----
+  const inner = Math.max(1, sidebarWidth - 4);
+  const innerHeight = Math.max(1, bodyHeight - 2);
+  const ordered = manager.ordered();
+  type Row = { key: string; el: ReactElement };
+  const threadRows: Row[] = [];
+  threadRows.push({
+    key: 'master',
+    el: <SideRow glyph="◆" glyphColor="blue" name="Master" label="new thread" width={inner} selected={selectedId === null} active={focus === 'threads'} />,
+  });
+  for (const p of manager.pending) {
+    threadRows.push({ key: p.id, el: <SideRow glyph="⋯" name={p.label} label={p.stage === 'naming' ? 'naming' : 'worktree'} width={inner} selected={false} active={false} dim /> });
+  }
+  for (const t of ordered) {
+    const b = threadBadge(t.state);
+    threadRows.push({
+      key: t.state.id,
+      el: <SideRow glyph={b.glyph} glyphColor={b.color} name={t.state.title} label={b.label} labelColor={b.labelColor} width={inner} selected={selectedId === t.state.id} active={focus === 'threads'} />,
+    });
+  }
+  const listMax = Math.max(3, Math.floor(innerHeight / 2));
+  const listHeight = Math.min(threadRows.length, listMax);
+  const selRow = Math.max(0, threadRows.findIndex((r) => r.key === (selectedId ?? 'master')));
+  const listTop = Math.min(Math.max(0, selRow - listHeight + 1), Math.max(0, threadRows.length - listHeight));
+  const shownThreadRows = threadRows.slice(listTop, listTop + listHeight);
+  const todoHeight = Math.max(0, innerHeight - listHeight - 1);
+  const doneCount = items.filter((i) => i.status === 'done').length;
 
   return (
     <Box flexDirection="column" width={cols} height={rows - 1}>
       <Box justifyContent="space-between" height={1}>
         <Text bold wrap="truncate">
           custom-harness <Text dimColor>· {basename(repoRoot)} · base {baseBranch}</Text>
-          {sidebarWidth === 0 && s ? <Text dimColor> · {s.title} · {s.status} · {doneCount}/{s.items.length}</Text> : null}
+          {sidebarWidth === 0 ? <Text dimColor> · {s ? `${s.title} · ${needsYou(s) ?? s.status} · ${doneCount}/${items.length}` : 'Master'}</Text> : null}
         </Text>
         <Box flexShrink={0} marginLeft={1}>
-          <Text dimColor wrap="truncate">
-            5h {pct(s?.rateLimit?.fiveHour)} · 7d {pct(s?.rateLimit?.sevenDay)} · ${(s?.costUsd ?? 0).toFixed(3)}
+          <Text wrap="truncate">
+            {needCount ? <Text color={ATTENTION} bold>{needCount} need{needCount === 1 ? 's' : ''} you · </Text> : null}
+            <Text dimColor>
+              {manager.runningCount}/{manager.maxRunning} running · 5h {pct(fiveHour)} · 7d {pct(sevenDay)} · ${totalCost.toFixed(3)}
+            </Text>
           </Text>
         </Box>
       </Box>
       <Box height={bodyHeight}>
         {sidebarWidth > 0 && (
-        <Box flexDirection="column" width={sidebarWidth} flexShrink={0} borderStyle="round" borderColor="gray" paddingX={1}>
-          {s ? (
-            <>
-              <Text bold wrap="truncate">
-                {s.title}
-              </Text>
-              <Text dimColor wrap="truncate">
-                {s.question || s.awaitingReply ? <Text color="yellow">? question</Text> : s.status}
-                {s.thinking ? ' · thinking…' : ''} · {s.branch}
-              </Text>
-              <Text> </Text>
-              {layoutTodos(s.items, focus === 'nav' ? selectedId : undefined, expanded, sidebarWidth - 4, bodyHeight - 5).map((row) => (
-                <Text key={row.key} wrap="truncate" inverse={row.selected}>
-                  {row.glyph ? <Text color={row.selected ? undefined : row.glyph.color}>{row.glyph.glyph}</Text> : ' '} {row.text}
-                </Text>
-              ))}
-            </>
-          ) : (
-            <Text dimColor>No thread yet. Type a task to start one.</Text>
-          )}
-        </Box>
+          <Box flexDirection="column" width={sidebarWidth} flexShrink={0} borderStyle="round" borderColor={focus === 'input' ? 'gray' : 'white'} paddingX={1}>
+            {shownThreadRows.map((r) => (
+              <Box key={r.key}>{r.el}</Box>
+            ))}
+            <Text dimColor wrap="truncate">
+              {('─ ' + (s ? 'Todos' : 'Master') + ' ').padEnd(inner, '─')}
+            </Text>
+            {s ? (
+              items.length ? (
+                layoutTodos(items, focus === 'todos' ? selectedTodoId : undefined, expanded, inner, todoHeight).map((row) => (
+                  <Text key={row.key} wrap="truncate" inverse={row.selected}>
+                    {row.glyph ? <Text color={row.selected ? undefined : row.glyph.color}>{row.glyph.glyph}</Text> : ' '} {row.text}
+                  </Text>
+                ))
+              ) : (
+                <Text dimColor wrap="truncate">No todos yet</Text>
+              )
+            ) : (
+              <Text dimColor wrap="wrap">Typing here starts a new thread.</Text>
+            )}
+          </Box>
         )}
         <Box flexDirection="column" flexGrow={1} paddingX={1} overflow="hidden">
-          {lines.map((l, i) => (
+          {mainLines.map((l, i) => (
             <SegLine key={i} segs={l.segs} />
           ))}
         </Box>
       </Box>
-      <Box
-        borderStyle="round"
-        borderColor={focus === 'input' ? inputColor : 'gray'}
-        paddingX={1}
-        flexDirection="column"
-        height={inputLines + 2}
-      >
+      <Box borderStyle="round" borderColor={focus === 'input' ? inputColor : 'gray'} paddingX={1} flexDirection="column" height={inputLines + 2}>
         {panel ? panel.slice(0, inputLines).map((segs, i) => <SegLine key={i} segs={segs} />) : shownRows.map((vl, i) => {
           const row = top + i;
           const lineStr = input.slice(vl.start, vl.end);
@@ -503,7 +645,7 @@ export function App({ repoRoot, baseBranch, sessionOpts, initialThread, createTh
             → {target}
           </Text>
         </Box>
-        <Text dimColor wrap="truncate">
+        <Text color={error ? 'red' : undefined} dimColor={!error} wrap="truncate">
           {help}
         </Text>
       </Box>

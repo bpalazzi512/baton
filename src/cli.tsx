@@ -59,7 +59,8 @@ async function main() {
     titler: process.env.HARNESS_NO_TITLES ? undefined : claudeTitler({ claudePath, model: process.env.HARNESS_TITLE_MODEL }),
   };
   const restoreScreen = enterAlternateScreen();
-  const app = render(<App repoRoot={root} baseBranch={baseBranch} sessionOpts={sessionOpts} />, { exitOnCtrlC: false });
+  const maxRunning = process.env.HARNESS_MAX_THREADS ? Number(process.env.HARNESS_MAX_THREADS) : undefined;
+  const app = render(<App repoRoot={root} baseBranch={baseBranch} sessionOpts={sessionOpts} maxRunning={maxRunning} />, { exitOnCtrlC: false });
   try {
     await app.waitUntilExit();
   } finally {

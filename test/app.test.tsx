@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { render } from 'ink-testing-library';
+import { ThreadManager } from '../src/manager.ts';
 import { Thread } from '../src/thread.ts';
 import { App, layoutTodos, layoutTranscript } from '../src/ui/App.tsx';
 import { lineText, renderMarkdown } from '../src/ui/markdown.ts';
@@ -20,7 +21,7 @@ async function type(stdin: { write: (s: string) => void }, text: string) {
   }
 }
 
-test('first message creates a thread; Tab switches to follow-up; Esc enters nav', async () => {
+test('typing on Master starts a thread; selecting it targets it; Tab cycles modes; Esc goes to the thread list', async () => {
   let created: Thread | undefined;
   const { lastFrame, stdin, unmount } = render(
     <App
@@ -30,16 +31,28 @@ test('first message creates a thread; Tab switches to follow-up; Esc enters nav'
     />,
   );
   try {
-    assert.match(lastFrame()!, /No thread yet/);
+    assert.match(lastFrame()!, /No threads yet/);
+    assert.match(lastFrame()!, /›◆ Master/, 'Master is selected');
     assert.match(lastFrame()!, /→ new thread/);
-    assert.match(lastFrame()!, /> .*Describe a task to start a thread/, 'placeholder in the empty box');
+    assert.match(lastFrame()!, /> .*Describe a task to start a new thread/, 'placeholder in the empty box');
     await type(stdin, 'hello world');
     stdin.write('\r');
     await waitFor(() => !!created && created.state.items[0]?.status === 'done', 5000, 'first todo');
     await tick();
-    const frame = lastFrame()!;
-    assert.match(frame, /hello-world/);
-    assert.match(frame, /echo: hello world/);
+    let frame = lastFrame()!;
+    assert.match(frame, /→ new thread/, 'selection stays on Master so you can keep sending ideas');
+    assert.match(frame, /hello world\s+review/, 'the new thread is listed and needs review');
+    assert.match(frame, /1 needs you/);
+    // Esc to the thread list, ↓ to the thread, Enter to type to it.
+    stdin.write('\u001B');
+    await tick();
+    assert.match(lastFrame()!, /↑\/↓ thread · → todos/);
+    stdin.write('\u001B[B');
+    await tick();
+    stdin.write('\r');
+    await tick();
+    frame = lastFrame()!;
+    assert.match(frame, /echo: hello world/, 'main pane shows the selected thread');
     assert.match(frame, /→ hello-world · TODO/);
     assert.match(frame, /5h 12%/);
 
@@ -65,7 +78,7 @@ test('first message creates a thread; Tab switches to follow-up; Esc enters nav'
 
     stdin.write('\u001B');
     await tick();
-    assert.match(lastFrame()!, /nav: /);
+    assert.match(lastFrame()!, /↑\/↓ thread/);
   } finally {
     await created?.stop();
     unmount();
@@ -113,7 +126,7 @@ test('layoutTodos: collapsed truncates, expanded wraps the full text', () => {
   assert.equal(windowed[0]!.text, 'Short one');
 });
 
-test('Esc selects the active todo; Space expands it', async () => {
+test('Esc → thread list, → into todos (selects the active one), Space expands', async () => {
   const repo2 = makeRepo();
   const t = await Thread.create(repo2.root, 'expand', 'main', { claudePath: FAKE_CLAUDE });
   t.addTodo('slow');
@@ -122,7 +135,9 @@ test('Esc selects the active todo; Space expands it', async () => {
   try {
     await tick();
     assert.doesNotMatch(lastFrame()!, /so it truncates/);
-    stdin.write('\u001B');
+    stdin.write('\u001B'); // thread list
+    await tick();
+    stdin.write('\u001B[C'); // → into this thread's todos (selects the running one)
     await tick();
     stdin.write('\u001B[B'); // down arrow -> the long todo
     await tick();
@@ -284,7 +299,7 @@ describe('input editing in the app', () => {
   test('cursor movement edits in the middle; backslash-Enter adds a newline; Enter sends', async () => {
     const repo4 = makeRepo();
     let sent: string | undefined;
-    const fakeThread = { state: { slug: 'x', status: 'idle', branch: 'b', items: [], transcript: [], costUsd: 0, thinking: false }, on() {}, off() {}, addTodo(t: string) { sent = t; } } as any;
+    const fakeThread = { state: { id: 'fake', title: 'fake', slug: 'x', status: 'idle', branch: 'b', items: [], transcript: [], costUsd: 0, thinking: false, createdAt: 0 }, on() {}, off() {}, addTodo(t: string) { sent = t; } } as any;
     const { lastFrame, stdin, unmount } = render(<App repoRoot={repo4.root} baseBranch="main" initialThread={fakeThread} />);
     try {
       stdin.write('helo world');
@@ -318,7 +333,7 @@ describe('input editing in the app', () => {
   test('↑/↓ recall history, restore the draft, and history survives a relaunch', async () => {
     const repo5 = makeRepo();
     const sent: string[] = [];
-    const mk = () => ({ state: { slug: 'x', status: 'idle', branch: 'b', items: [], transcript: [], costUsd: 0, thinking: false }, on() {}, off() {}, addTodo(t: string) { sent.push(t); } }) as any;
+    const mk = () => ({ state: { id: 'fake', title: 'fake', slug: 'x', status: 'idle', branch: 'b', items: [], transcript: [], costUsd: 0, thinking: false, createdAt: 0 }, on() {}, off() {}, addTodo(t: string) { sent.push(t); } }) as any;
     let app = render(<App repoRoot={repo5.root} baseBranch="main" initialThread={mk()} />);
     try {
       for (const msg of ['first message', 'second message']) {
@@ -380,7 +395,8 @@ describe('thread naming', () => {
       await tick();
       ctx.app.stdin.write('\r');
       await tick();
-      assert.match(ctx.app.lastFrame()!, /Naming thread…/);
+      assert.match(ctx.app.lastFrame()!, /⋯ the login endpoint.*naming/, 'a pending row while it is being named');
+      assert.match(ctx.app.lastFrame()!, /> /, 'the input stays usable meanwhile');
       assert.deepEqual(ctx.createdWith, [], 'no worktree before the name arrives');
       release('Add login rate limiting');
       await waitFor(() => !!ctx.thread, 3000, 'thread');
@@ -389,7 +405,7 @@ describe('thread naming', () => {
       assert.equal(ctx.thread!.state.items[0]!.title, 'Add login rate limiting');
       assert.equal(ctx.thread!.state.items[0]!.text, 'the login endpoint needs rate limiting per IP and per account');
       await tick();
-      assert.match(ctx.app.lastFrame()!, /│ Add login rate limiting/);
+      assert.match(ctx.app.lastFrame()!, /│ +. Add login rate limiting/, 'listed in the sidebar by its AI name');
     } finally {
       await ctx.thread?.stop();
       ctx.app.unmount();
@@ -432,7 +448,7 @@ describe('question panel', () => {
       assert.match(frame, /Shared, survives restarts/);
       assert.match(frame, /3\. Type something else…/);
       assert.match(frame, /→ questions · QUESTION/);
-      assert.match(frame, /\? question/, 'sidebar shows the thread is waiting on a question');
+      assert.match(frame, /● questions\s+question/, 'sidebar flags the thread as waiting on a question');
       stdin.write('\u001B[B');
       await tick();
       assert.match(lastFrame()!, /❯ 2\. Memory/);
@@ -496,5 +512,116 @@ describe('questionKey', async () => {
   });
   test('Ctrl-X declines', () => {
     assert.deepEqual(questionKey(initialQuestionUi(), qs, 'x', { ctrl: true }, 40), { type: 'decline' });
+  });
+});
+
+describe('many threads', () => {
+  const DOWN = '\u001B[B';
+  const ESC = '\u001B';
+  const mkApp = (opts: { maxRunning?: number; config?: any } = {}) => {
+    const r = makeRepo();
+    const manager = new ThreadManager({
+      repoRoot: r.root,
+      baseBranch: 'main',
+      maxRunning: opts.maxRunning,
+      config: opts.config ?? {},
+      createThread: (title) => Thread.create(r.root, title, 'main', { claudePath: FAKE_CLAUDE }),
+      nameThread: async (text) => `T ${text.split(' ')[1] ?? text}`,
+    });
+    const app = render(<App repoRoot={r.root} baseBranch="main" manager={manager} />);
+    return { r, manager, app, done: async () => { await manager.stopAll(); app.unmount(); r.cleanup(); } };
+  };
+  const send = async (stdin: { write: (s: string) => void }, text: string) => {
+    stdin.write(text);
+    await tick();
+    stdin.write('\r');
+    await tick();
+  };
+
+  test('ideas sent on Master become separate threads; the cap queues the extra one', async () => {
+    const ctx = mkApp({ maxRunning: 1 });
+    try {
+      await send(ctx.app.stdin, 'slow one');
+      await send(ctx.app.stdin, 'slow two');
+      await waitFor(() => ctx.manager.threads.length === 2 && ctx.manager.threads.some((t) => t.state.queued), 5000, 'queued');
+      await tick();
+      const frame = ctx.app.lastFrame()!;
+      assert.match(frame, /1\/1 running/);
+      assert.match(frame, /▶ T one\s+0\/1/);
+      assert.match(frame, /… T two\s+queued/);
+      assert.match(frame, /→ new thread/, 'still on Master');
+    } finally {
+      await ctx.done();
+    }
+  });
+
+  test('n jumps to the next thread that needs you; ↑/↓ switch the main pane', async () => {
+    const ctx = mkApp();
+    try {
+      await send(ctx.app.stdin, 'write a.txt hi');
+      await send(ctx.app.stdin, 'echo second');
+      await waitFor(() => ctx.manager.needsYouCount === 2, 5000, 'both done');
+      ctx.app.stdin.write(ESC);
+      await tick();
+      ctx.app.stdin.write('n');
+      await tick();
+      let frame = ctx.app.lastFrame()!;
+      assert.match(frame, /›● T a\.txt/, 'jumped to the first flagged thread');
+      assert.match(frame, /⏺ Write\(a\.txt\)/);
+      ctx.app.stdin.write('n');
+      await tick();
+      frame = ctx.app.lastFrame()!;
+      assert.match(frame, /›● T second/);
+      assert.match(frame, /echo: echo second/);
+      ctx.app.stdin.write('\u001B[A');
+      await tick();
+      assert.match(ctx.app.lastFrame()!, /›● T a\.txt/);
+      assert.match(ctx.app.lastFrame()!, /2 need you/);
+    } finally {
+      await ctx.done();
+    }
+  });
+
+  test("a question on another thread flags it without stealing your focus", async () => {
+    const ctx = mkApp();
+    try {
+      await send(ctx.app.stdin, 'ask');
+      await waitFor(() => !!ctx.manager.threads[0]?.state.question, 5000, 'question');
+      await tick();
+      const frame = ctx.app.lastFrame()!;
+      assert.match(frame, /● T ask\s+question/);
+      assert.match(frame, /→ new thread/, 'still typing to Master');
+      assert.doesNotMatch(frame, /☐ Store/, 'the panel only opens on that thread');
+      ctx.app.stdin.write(ESC);
+      await tick();
+      ctx.app.stdin.write('n');
+      await tick();
+      assert.match(ctx.app.lastFrame()!, /☐ Store/, 'the panel shows on that thread');
+      assert.match(ctx.app.lastFrame()!, /↑\/↓ thread/, 'browsing onto it does not grab focus');
+      ctx.app.stdin.write('\r'); // Enter: start answering
+      await tick();
+      assert.match(ctx.app.lastFrame()!, /Enter select · 1-9 pick/);
+      assert.equal(ctx.manager.threads[0]!.state.question !== undefined, true, 'not answered by accident');
+    } finally {
+      await ctx.done();
+    }
+  });
+
+  test('failed setup: the thread needs you; s skips setup and runs', async () => {
+    const ctx = mkApp({ config: { worktreeSetup: { run: ['exit 1'] } } });
+    try {
+      await send(ctx.app.stdin, 'write b.txt hi');
+      await waitFor(() => ctx.manager.threads[0]?.state.status === 'setup-failed', 5000, 'failed');
+      ctx.app.stdin.write(ESC);
+      await tick();
+      ctx.app.stdin.write(DOWN);
+      await tick();
+      assert.match(ctx.app.lastFrame()!, /setup failed/);
+      assert.match(ctx.app.lastFrame()!, /r retry setup · s skip setup/);
+      ctx.app.stdin.write('s');
+      await waitFor(() => ctx.manager.threads[0]!.state.items[0]!.status === 'done', 5000, 'ran');
+    } finally {
+      await ctx.done();
+    }
   });
 });

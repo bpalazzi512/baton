@@ -187,9 +187,9 @@ For debugging or steering a thread by hand, `t` opens its session as a real, int
 ## Milestones
 0. ~~**Spike**~~ done. See `spike/FINDINGS.md`.
 1. ~~**One thread end to end:**~~ done. Worktree, SessionRunner, todo/follow-up queue, checkpoint commits, minimal Ink view. Run with `bin/harness` inside a repo.
-2. **Many threads:** sidebar, keys, input targeting, todo/follow-up modes, the running-thread cap and queue, the needs-you flag (sidebar, header count, bell, `n`), and the worktree setup step (copy/symlink/run, the `setting-up` state, and the first-run hint).
-3. **Persistence and handoff:** state.json, paused-on-relaunch, `--resume`, and the `t` terminal handoff, which reuses the same resume path. This lands early so later work is restart-safe.
-4. **Master:** MCP server, MasterRunner, routing input through the master.
+2. ~~**Many threads:**~~ done. Thread list with a Master row (typing there starts a new thread; the selected row is where you type), ↑/↓ threads and → / ← into todos, a running-thread cap with fair queueing, the needs-you flag (sidebar badge, header count, bell, `n`), non-blocking thread creation, and worktree setup (`.harness.json`, `setting-up`, `r`/`s`, one-time hint).
+3. **Master:** MCP server, MasterRunner, routing input through the master. (Moved ahead of persistence so the ideas → master → threads flow is usable sooner.)
+4. **Persistence and handoff:** state.json, paused-on-relaunch, `--resume`, and the `t` terminal handoff, which reuses the same resume path.
 5. **Review and merge:** `d` / `o`, the companion editor extension, the merge confirmation panel, the squash-merge pipeline, the conflict loop, cleanup.
 6. **Propagation and integration:** the master's post-merge sync decision, `sync_thread`, `link_threads`, and the integration check inside `m`.
 

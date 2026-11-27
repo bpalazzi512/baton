@@ -5,6 +5,8 @@ import { commitAll, createWorktree } from './git.ts';
 import { slugify } from './paths.ts';
 import { SessionRunner, type ResultEvent, type SessionOptions, type StreamEvent } from './session.ts';
 import { needsTitle, type Titler } from './titles.ts';
+import type { WorktreeSetup } from './config.ts';
+import { runWorktreeSetup } from './setup.ts';
 
 export type ItemKind = 'todo' | 'followup' | 'now';
 
@@ -24,7 +26,35 @@ export interface QueueItem {
   commit?: string | null;
 }
 
-export type ThreadStatus = 'running' | 'idle' | 'stopped' | 'error';
+export type ThreadStatus = 'running' | 'idle' | 'stopped' | 'error' | 'setting-up' | 'setup-failed';
+
+/** Limits how many threads run turns at once. Waiting threads get a slot in the order they asked. */
+export interface SlotPool {
+  tryAcquire(thread: Thread): boolean;
+  release(thread: Thread): void;
+}
+
+/** Why a thread is waiting on you, or null if it isn't. Running, queued and rate-limited threads never are. */
+export type NeedsYouReason = 'question' | 'review' | 'turn failed' | 'interrupted' | 'setup failed';
+
+export function needsYou(state: ThreadState): NeedsYouReason | null {
+  if (state.question || state.awaitingReply) return 'question';
+  switch (state.status) {
+    case 'setup-failed':
+      return 'setup failed';
+    case 'error':
+      return 'turn failed';
+    case 'stopped': {
+      const last = [...state.items].reverse().find((i) => i.status !== 'pending');
+      return last?.status === 'interrupted' ? 'interrupted' : 'turn failed';
+    }
+    case 'idle':
+      if (!state.queued && state.items.length > 0 && state.items.every((i) => i.status !== 'pending' && i.status !== 'active')) return 'review';
+      return null;
+    default:
+      return null;
+  }
+}
 
 export type EntryKind = 'user' | 'assistant' | 'tool' | 'tool-error' | 'harness' | 'error';
 export interface TranscriptEntry {
@@ -57,6 +87,12 @@ export interface ThreadState {
   question?: PendingQuestion;
   /** The last turn ended by asking you something in plain text; the queue waits for your reply. */
   awaitingReply?: boolean;
+  /** Has work to do but every running slot is taken. */
+  queued?: boolean;
+  /** Output from a failed worktree setup. */
+  setupError?: string;
+  /** When the thread was created (ms), for stable ordering. */
+  createdAt: number;
 }
 
 export interface QuestionOption {
@@ -159,6 +195,10 @@ export class Thread extends EventEmitter<ThreadEvents> {
   private session: SessionRunner;
   private stderrTail = '';
   private committing = false;
+  /** Set by the manager; without one, the thread runs whenever it has work. */
+  slots?: SlotPool;
+  private holdsSlot = false;
+  private setupArgs?: { setup: WorktreeSetup; repoRoot: string };
   /** Set by sendNow: when the interrupted turn ends, keep going instead of pausing the queue. */
   private continueAfterInterrupt = false;
   /** Last text Claude wrote this turn (reset by a later tool call), to spot a closing question. */
@@ -204,6 +244,7 @@ export class Thread extends EventEmitter<ThreadEvents> {
       baseBranch,
       sessionId: randomUUID(),
       status: 'idle',
+      createdAt: Date.now(),
       items: [],
       transcript: [],
       costUsd: 0,
@@ -328,11 +369,28 @@ export class Thread extends EventEmitter<ThreadEvents> {
     await this.session.stop();
   }
 
-  /** Start the next pending item if the thread is free. */
+  /** Start the next pending item if the thread is free and a running slot is available. */
   pump(): void {
     if (this.state.status !== 'idle' || this.committing || this.state.awaitingReply) return;
     const next = this.state.items.find((i) => i.status === 'pending');
-    if (!next) return;
+    if (!next) {
+      if (this.state.queued) {
+        this.state.queued = false;
+        this.changed();
+      }
+      return;
+    }
+    if (this.slots && !this.holdsSlot) {
+      if (!this.slots.tryAcquire(this)) {
+        if (!this.state.queued) {
+          this.state.queued = true;
+          this.changed();
+        }
+        return;
+      }
+      this.holdsSlot = true;
+    }
+    this.state.queued = false;
     next.status = 'active';
     this.state.status = 'running';
     this.lastAssistantText = '';
@@ -445,8 +503,62 @@ export class Thread extends EventEmitter<ThreadEvents> {
         this.state.status = 'stopped';
       }
     }
+    // Give the slot back so a waiting thread can go first. A send-now keeps it: it runs immediately.
+    if (!(this.state.status === 'idle' && continueAfterInterrupt)) this.releaseSlot();
     this.changed();
     this.pump();
+  }
+
+  private releaseSlot(): void {
+    if (!this.holdsSlot) return;
+    this.holdsSlot = false;
+    this.slots?.release(this);
+  }
+
+  /**
+   * Prepare the worktree (copy/symlink/run from the repo's config) before the first turn.
+   * Todos added meanwhile wait. On failure the thread needs you: retrySetup() or skipSetup().
+   */
+  async runSetup(setup: WorktreeSetup | undefined, repoRoot: string): Promise<void> {
+    if (!setup || !(setup.copy?.length || setup.symlink?.length || setup.run?.length)) return;
+    this.setupArgs = { setup, repoRoot };
+    this.state.status = 'setting-up';
+    this.state.setupError = undefined;
+    this.changed();
+    const res = await runWorktreeSetup(setup, repoRoot, this.state.worktreePath, (kind, text) => {
+      this.log(kind, text);
+      this.changed();
+    });
+    if (res.ok) {
+      this.state.status = 'idle';
+      this.log('harness', '✓ worktree ready');
+    } else {
+      this.state.status = 'setup-failed';
+      this.state.setupError = res.error;
+      this.log('error', 'Worktree setup failed. Press r to retry (after fixing the config) or s to skip setup and start anyway.');
+    }
+    this.changed();
+    this.pump();
+  }
+
+  retrySetup(): void {
+    if (this.state.status !== 'setup-failed' || !this.setupArgs) return;
+    void this.runSetup(this.setupArgs.setup, this.setupArgs.repoRoot);
+  }
+
+  skipSetup(): void {
+    if (this.state.status !== 'setup-failed') return;
+    this.state.status = 'idle';
+    this.state.setupError = undefined;
+    this.log('harness', 'Setup skipped; starting without it');
+    this.changed();
+    this.pump();
+  }
+
+  /** Add a harness message to the transcript (hints, notices). */
+  note(kind: 'harness' | 'error', text: string): void {
+    this.log(kind, text);
+    this.changed();
   }
 
   private lastProcessCost = 0;
@@ -460,6 +572,7 @@ export class Thread extends EventEmitter<ThreadEvents> {
   private onExit(code: number | null, signal: string | null, expected: boolean): void {
     this.priorCost += this.lastProcessCost;
     this.lastProcessCost = 0;
+    this.releaseSlot();
     if (expected) return;
     const item = this.currentItem;
     if (item) item.status = 'failed';
