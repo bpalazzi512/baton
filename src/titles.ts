@@ -5,7 +5,11 @@ export type Titler = (text: string) => Promise<string | null>;
 
 const SYSTEM_PROMPT =
   'You write short labels for todo items in a coding tool. Reply with ONLY the label: 2-4 words and ' +
-  'at most 26 characters, imperative, no trailing period, no quotes. Prefer the key file or function name.';
+  'at most 26 characters, imperative, no trailing period, no quotes, no "Label:" or similar prefix. ' +
+  'Prefer the key file or function name.';
+
+/** Prefixes small models sometimes put before the label ("Todo label: Fix X", "Title - Fix X"). */
+const PREFIX_RE = /^(?:\*\*)?(?:(?:todo|thread|short)\s+)?(?:label|title|name)(?:\*\*)?(?:\s*:|\s+[-–—]\s)\s*(?:\*\*)?/i;
 
 /** Texts this short (and single-line) are already a fine label. */
 export function needsTitle(text: string, maxLen = 28): boolean {
@@ -13,7 +17,8 @@ export function needsTitle(text: string, maxLen = 28): boolean {
 }
 
 export function cleanTitle(raw: string): string | null {
-  const line = raw.trim().split('\n')[0]!.trim().replace(/^["'`]+|["'`.]+$/g, '').trim();
+  const strip = (t: string) => t.trim().replace(/^["'`*]+|["'`*.]+$/g, '').trim();
+  const line = strip(strip(raw.trim().split('\n')[0]!).replace(PREFIX_RE, ''));
   if (!line || line.length > 60) return null;
   return line;
 }

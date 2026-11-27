@@ -232,6 +232,12 @@ test('cleanTitle / needsTitle', async () => {
   const { cleanTitle, needsTitle } = await import('../src/titles.ts');
   assert.equal(cleanTitle('"Document greet in README."\n'), 'Document greet in README');
   assert.equal(cleanTitle(''), null);
+  assert.equal(cleanTitle('Todo label: Fix login redirect'), 'Fix login redirect');
+  assert.equal(cleanTitle('"Label: Fix login redirect."'), 'Fix login redirect');
+  assert.equal(cleanTitle('**Title:** Add retry to fetch'), 'Add retry to fetch');
+  assert.equal(cleanTitle('Name things better'), 'Name things better');
+  assert.equal(cleanTitle('Title-case the headers'), 'Title-case the headers');
+  assert.equal(cleanTitle('Title - Fix X'), 'Fix X');
   assert.equal(needsTitle('fix typo'), false);
   assert.equal(needsTitle('line one\nline two'), true);
 });
