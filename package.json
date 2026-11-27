@@ -2,6 +2,7 @@
   "name": "baton",
   "version": "1.0.0",
   "description": "Terminal harness that runs parallel Claude Code threads in git worktrees",
+  "license": "GPL-3.0-or-later",
   "scripts": {
     "start": "tsx src/cli.tsx",
     "typecheck": "tsc --noEmit",
