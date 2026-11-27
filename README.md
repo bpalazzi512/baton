@@ -45,6 +45,7 @@ BATON_MODEL=haiku baton     # cheaper model while trying it out
 | Input | Enter / `\`+Enter | Send / newline |
 | Input | ↑ ↓ | Move between lines, then input history |
 | Input | Tab | todo → follow-up → now |
+| Input | `@` | File picker: type to fuzzy-match repo files, ↑ ↓ choose, Tab/Enter insert, Esc close |
 | Input | Esc | Go to the thread list |
 | Thread list | ↑ ↓ | Select a thread (it's where you type) |
 | Thread list | → / ← | Into / out of the thread's todos (Space expands one) |

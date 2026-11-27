@@ -747,3 +747,41 @@ test('osc52 encodes the text for the terminal clipboard', async () => {
   const { osc52 } = await import('../src/clipboard.ts');
   assert.equal(osc52('hi ✓'), `\x1b]52;c;${Buffer.from('hi ✓').toString('base64')}\x07`);
 });
+
+test('@ opens a file picker over the repo; ↓ moves, Tab inserts, Esc closes it', async () => {
+  const r = makeRepo();
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  mkdirSync(`${r.root}/src/ui`, { recursive: true });
+  writeFileSync(`${r.root}/src/ui/editor.ts`, '');
+  writeFileSync(`${r.root}/src/ui/App.tsx`, '');
+  writeFileSync(`${r.root}/notes.md`, '');
+  const { lastFrame, stdin, unmount } = render(<App repoRoot={r.root} baseBranch="main" />);
+  try {
+    await type(stdin, 'look at @edit');
+    await waitFor(() => /› @src\/ui\/editor\.ts/.test(lastFrame()!), 3000, 'suggestions');
+    assert.match(lastFrame()!, /Tab\/Enter insert/);
+    stdin.write('\t');
+    await tick();
+    assert.match(lastFrame()!, /> look at @src\/ui\/editor\.ts /);
+    assert.doesNotMatch(lastFrame()!, /Tab\/Enter insert/, 'picker closes after a file');
+    // A directory keeps the picker open on its contents; Enter inserts rather than submits.
+    await type(stdin, '@sr');
+    await waitFor(() => /› @src\//.test(lastFrame()!), 3000, 'dir suggestion');
+    stdin.write('\r');
+    await tick();
+    await waitFor(() => /@src\/ui\//.test(lastFrame()!), 3000, 'dir contents');
+    stdin.write('\r');
+    await tick();
+    assert.match(lastFrame()!, /› @src\/ui\/App\.tsx/);
+    stdin.write('\u001B[B');
+    await tick();
+    assert.match(lastFrame()!, /› @src\/ui\/editor\.ts/);
+    stdin.write('\u001B');
+    await tick();
+    assert.doesNotMatch(lastFrame()!, /Tab\/Enter insert/, 'Esc closes the picker');
+    assert.match(lastFrame()!, /→ new thread/, 'and keeps focus in the input');
+  } finally {
+    unmount();
+    r.cleanup();
+  }
+});

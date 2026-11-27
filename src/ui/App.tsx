@@ -8,6 +8,7 @@ import { ThreadManager } from '../manager.ts';
 import { discardPanelLines, mergePanelLines } from './confirm.ts';
 import { kindMark, needsYou, Thread, type ItemStatus, type QueueItem, type ThreadSessionOptions, type ThreadState, type TranscriptEntry } from '../thread.ts';
 import { applyKey, cursorPosition, navigateHistory, wrapWithOffsets, type EditorState, type HistoryNav } from './editor.ts';
+import { atToken, FileIndex, insertPath, rankPaths } from './filepicker.ts';
 import { initialQuestionUi, questionKey, questionPanelLines, type QuestionUiState } from './question.ts';
 import { computeLayout, inputTextWidth, MIN_COLS, MIN_ROWS, useTerminalSize } from './layout.ts';
 import { lineText, renderMarkdown, wrapSegs, type Seg, type StyledLine } from './markdown.ts';
@@ -305,6 +306,11 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
   const [selectedTodoId, setSelectedTodoId] = useState<string | undefined>();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [questionUi, setQuestionUi] = useState<QuestionUiState>(initialQuestionUi);
+  /** @ file picker: repo paths per root, the highlighted suggestion, and the @ it was closed at (Esc). */
+  const fileIndexRef = useRef<FileIndex | null>(null);
+  if (!fileIndexRef.current) fileIndexRef.current = new FileIndex();
+  const pickerSel = useRef(0);
+  const pickerDismissed = useRef<number | null>(null);
   /** Merge/discard confirmation for a thread: replaces the input box until you press y or anything else. */
   const [confirm, setConfirm] = useState<
     | { kind: 'merge'; threadId: string; title: string; preview?: MergePreview; running?: boolean }
@@ -350,6 +356,17 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
     if (sameThread && arrived) setFocus('input');
     viewedRef.current = { id: selectedId, question: pendingQuestion?.requestId, reply: awaitingReply };
   }, [selectedId, pendingQuestion?.requestId, awaitingReply]);
+
+  // ---- @ file picker ----
+  const pickerRoot = s?.worktreePath ?? repoRoot;
+  const token = focus === 'input' && !confirm && !pendingQuestion ? atToken(editorRef.current) : null;
+  // Esc closes the picker for that one @; typing a new @ (or leaving the token) opens it again.
+  if (pickerDismissed.current !== null && token?.start !== pickerDismissed.current) pickerDismissed.current = null;
+  const pickerLimit = Math.max(0, Math.min(6, (size.rows || 30) - 16));
+  const pickerPaths = token && token.start !== pickerDismissed.current && pickerLimit ? fileIndexRef.current.get(pickerRoot, rerender) : undefined;
+  const suggestions = token && pickerPaths ? rankPaths(pickerPaths, token.query, pickerLimit) : [];
+  const pickerOpen = suggestions.length > 0;
+  if (pickerSel.current >= suggestions.length) pickerSel.current = 0;
 
   const navIds: (string | null)[] = [null, ...manager.ordered().map((t) => t.state.id)];
   const moveThread = (delta: number) => {
@@ -527,6 +544,23 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
       else if (qa.type === 'decline') thread.declineQuestion();
       return;
     }
+    // Re-read the token from the live editor: keys can arrive faster than renders.
+    const liveToken = pickerOpen ? atToken(editorRef.current) : null;
+    if (pickerOpen && liveToken && liveToken.start === token?.start) {
+      if (key.upArrow || key.downArrow) {
+        pickerSel.current = (pickerSel.current + (key.upArrow ? -1 : 1) + suggestions.length) % suggestions.length;
+        return bumpEditor();
+      }
+      if (key.tab || (key.return && !key.shift && !key.meta)) {
+        const chosen = suggestions[pickerSel.current]!;
+        pickerSel.current = 0;
+        return setEditor(insertPath(editorRef.current, liveToken, chosen));
+      }
+      if (key.escape) {
+        pickerDismissed.current = liveToken.start;
+        return bumpEditor();
+      }
+    }
     if (key.escape) return setFocus('threads');
     if (key.tab) {
       if (thread) setMode((m) => nextMode[m]);
@@ -535,6 +569,8 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
     const action = applyKey(editorRef.current, ch, key, inputWrapWidth);
     switch (action.type) {
       case 'edit':
+        // A new query starts at the top of the list.
+        if (action.state.text !== editorRef.current.text) pickerSel.current = 0;
         setEditor(action.state);
         break;
       case 'submit':
@@ -564,7 +600,7 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
       : null;
   const { cols, rows, tooSmall, sidebarWidth, bodyHeight, transcriptWidth, inputLines } = panel
     ? computeLayout(size.cols, size.rows, panel.length, panel.length, hideSidebar)
-    : computeLayout(size.cols, size.rows, inputVisual.length, undefined, hideSidebar);
+    : computeLayout(size.cols, size.rows, inputVisual.length, undefined, hideSidebar, suggestions.length);
   const target = confirm
     ? `${confirm.title} · ${confirm.kind === 'merge' ? 'MERGE' : 'DISCARD'}`
     : !thread
@@ -606,6 +642,8 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
     ? 'Stopping threads…'
     : confirm
       ? confirm.running ? 'Working…' : 'y confirms · any other key cancels'
+    : pickerOpen
+      ? '↑/↓ choose · Tab/Enter insert · Esc close'
     : error ?? notice ?? (focus === 'threads'
       ? s?.status === 'setup-failed'
         ? 'r retry setup · s skip setup · ↑/↓ thread · Enter type · q quit'
@@ -731,6 +769,15 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
           );
         })}
       </Box>
+      {pickerOpen && (
+        <Box flexDirection="column" height={suggestions.length} paddingX={2}>
+          {suggestions.map((p, i) => (
+            <Text key={p} wrap="truncate-start" inverse={i === pickerSel.current} color={i === pickerSel.current ? undefined : p.endsWith('/') ? 'blue' : undefined}>
+              {i === pickerSel.current ? '› ' : '  '}@{p}
+            </Text>
+          ))}
+        </Box>
+      )}
       <Box justifyContent="space-between" height={1}>
         <Box flexShrink={0} marginRight={2}>
           <Text color={inputColor} wrap="truncate">
