@@ -3,6 +3,11 @@ import { repoRoot as findRepoRoot, resolveMainBranch } from './git.ts';
 import { claudeTitler } from './titles.ts';
 import { App } from './ui/App.tsx';
 
+// bin/baton runs `tsx --tsconfig <baton>/tsconfig.json`, and tsx exports that as TSX_TSCONFIG_PATH.
+// Left set, it reaches every thread's claude and its shell, so any tsx a thread runs (e.g. a repo's
+// tests) compiles against baton's tsconfig instead of its own. tsx has already read it by now.
+delete process.env.TSX_TSCONFIG_PATH;
+
 const ENTER_ALT_SCREEN = '\x1b[?1049h';
 const LEAVE_ALT_SCREEN = '\x1b[?1049l';
 const CLEAR_SCREEN = '\x1b[2J\x1b[3J\x1b[H';
