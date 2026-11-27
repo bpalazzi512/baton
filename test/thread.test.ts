@@ -26,13 +26,13 @@ async function newThread(title: string) {
 const allSettled = (t: Thread) => t.state.items.every((i) => i.status !== 'pending' && i.status !== 'active') && t.state.status !== 'running';
 
 describe('Thread', () => {
-  test('creates a worktree outside the repo on harness/<slug>', async () => {
+  test('creates a worktree outside the repo on baton/<slug>', async () => {
     const t = await newThread('Add Login Rate Limit!');
     assert.equal(t.state.slug, 'add-login-rate-limit');
-    assert.equal(t.state.branch, 'harness/add-login-rate-limit');
+    assert.equal(t.state.branch, 'baton/add-login-rate-limit');
     assert.ok(t.state.worktreePath.startsWith(repo.home));
     assert.ok(!t.state.worktreePath.startsWith(repo.root));
-    assert.equal(gitOut(t.state.worktreePath, 'rev-parse', '--abbrev-ref', 'HEAD'), 'harness/add-login-rate-limit');
+    assert.equal(gitOut(t.state.worktreePath, 'rev-parse', '--abbrev-ref', 'HEAD'), 'baton/add-login-rate-limit');
   });
 
   test('picks a free slug when one is taken', async () => {
@@ -244,9 +244,9 @@ test('endsWithQuestion', () => {
 });
 
 test('the thread prompt tells Claude where its work is visible and how to point the user there', () => {
-  const p = threadSystemPrompt({ title: 'Greet', worktreePath: '/h/wt/greet', branch: 'harness/greet', baseBranch: 'main' });
+  const p = threadSystemPrompt({ title: 'Greet', worktreePath: '/h/wt/greet', branch: 'baton/greet', baseBranch: 'main' });
   assert.match(p, /NOT in the user's main checkout/);
   assert.match(p, /`cd \/h\/wt\/greet`/);
-  assert.match(p, /git diff main\.\.\.harness\/greet/);
-  assert.match(p, /Never suggest `git checkout harness\/greet`/);
+  assert.match(p, /git diff main\.\.\.baton\/greet/);
+  assert.match(p, /Never suggest `git checkout baton\/greet`/);
 });

@@ -201,7 +201,7 @@ describe('finishing threads', () => {
     assert.equal(readFileSync(join(repo.root, 'a.txt'), 'utf8'), 'hello\n', 'main checkout has the work');
     assert.deepEqual(gitOut(repo.root, 'log', '--format=%s', '-2').split('\n'), ['Add greeting', 'init'], 'one squashed commit');
     assert.equal(existsSync(t.state.worktreePath), false, 'worktree removed');
-    assert.equal(gitOut(repo.root, 'branch', '--list', 'harness/*'), '', 'branch deleted');
+    assert.equal(gitOut(repo.root, 'branch', '--list', 'baton/*'), '', 'branch deleted');
     assert.equal(m.threads.length, 0, 'thread removed from the list');
   });
 
@@ -269,7 +269,7 @@ describe('finishing threads', () => {
     assert.equal(p.commitsAhead, 1);
     await m.discard(t);
     assert.equal(existsSync(t.state.worktreePath), false);
-    assert.equal(gitOut(repo.root, 'branch', '--list', 'harness/*'), '');
+    assert.equal(gitOut(repo.root, 'branch', '--list', 'baton/*'), '');
     assert.equal(existsSync(join(repo.root, 'junk.txt')), false);
     assert.equal(m.threads.length, 0);
   });

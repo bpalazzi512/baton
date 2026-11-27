@@ -26,7 +26,7 @@ export interface LoadedConfig {
 }
 
 /** Shared config committed in the repo. */
-export const repoConfigPath = (repoRoot: string) => join(repoRoot, '.harness.json');
+export const repoConfigPath = (repoRoot: string) => join(repoRoot, '.baton.json');
 /** Local-only config; wins over the repo file. */
 export const localConfigPath = (repoRoot: string) => join(repoDataDir(repoRoot), 'config.json');
 

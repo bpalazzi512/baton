@@ -193,7 +193,7 @@ export class ThreadManager extends EventEmitter<ManagerEvents> implements SlotPo
       [
         'Tip: new worktrees only contain tracked files, and this repo has gitignored files it may need:',
         ...suggestion.reasons.map((r) => `  - ${r}`),
-        'To prepare each new thread automatically, save this as .harness.json in the repo root:',
+        'To prepare each new thread automatically, save this as .baton.json in the repo root:',
         JSON.stringify({ worktreeSetup: suggestion.setup }, null, 2),
         '(Shown once per repo.)',
       ].join('\n'),

@@ -1,4 +1,4 @@
-# Custom Harness: V0 Plan
+# Baton: V0 Plan
 
 A terminal UI (Ink) that runs several Claude Code sessions in parallel, one per git worktree, with a master agent routing new ideas into threads. It uses the Claude Code CLI you're logged into, not the API.
 
@@ -52,7 +52,7 @@ A terminal UI (Ink) that runs several Claude Code sessions in parallel, one per 
 - A Claude session at the repo root, started with `--strict-mcp-config` and the harness server passed inline in `--mcp-config`. Its tools are limited to `Read`, `Grep`, `Glob` and the harness MCP tools, so it can look at the code but can't edit it.
 - MCP tools:
   - `list_threads()`: id, title, goal, status, todos, changed files
-  - `create_thread(title, goal, todos[])`: `title` is a short AI name (2–4 words) that becomes the branch and worktree name (`harness/<slug>`), so threads are never named after the first words of a message. Until the master exists, the harness gets this name from a one-shot Haiku summary before creating the worktree, falling back to the first words only if naming fails or takes over 15s.
+  - `create_thread(title, goal, todos[])`: `title` is a short AI name (2–4 words) that becomes the branch and worktree name (`baton/<slug>`), so threads are never named after the first words of a message. Until the master exists, the harness gets this name from a one-shot Haiku summary before creating the worktree, falling back to the first words only if naming fails or takes over 15s.
   - `add_todo(thread_id, text)`: appended to the end of the list
   - `queue_followup(thread_id, text)`: runs right after the current turn
   - `sync_thread(thread_id)`: puts a "sync with main" step at the front of the thread's queue
@@ -94,11 +94,11 @@ For debugging or steering a thread by hand, `t` opens its session as a real, int
 
 ## Git flow
 
-- **Worktrees** live outside the repo, at `~/.custom-harness/<repo>-<hash>/worktrees/<slug>`, on branch `harness/<slug>` taken from `main`. Keeping them outside stops the main editor window and the master's searches from seeing duplicate files.
+- **Worktrees** live outside the repo, at `~/.baton/<repo>-<hash>/worktrees/<slug>`, on branch `baton/<slug>` taken from `main`. Keeping them outside stops the main editor window and the master's searches from seeing duplicate files.
 - **Worktree setup:** a fresh worktree has only tracked files, so gitignored things a project needs to run (`node_modules`, `.env`, local config, build output) are missing. Each repo can declare a setup step that runs once, right after the worktree is created and before the thread's first turn:
   ```jsonc
-  // .harness.json in the repo root (commit it to share with the team), or
-  // ~/.custom-harness/<repo>-<hash>/config.json (local only; wins if both exist)
+  // .baton.json in the repo root (commit it to share with the team), or
+  // ~/.baton/<repo>-<hash>/config.json (local only; wins if both exist)
   {
     "worktreeSetup": {
       "copy": [".env", ".env.local", "config/*.local.json"],  // globs, from the main checkout
@@ -113,9 +113,9 @@ For debugging or steering a thread by hand, `t` opens its session as a real, int
   - **Failures:** if a command fails or times out, the thread doesn't start. It gets the needs-you flag (`● setup failed`) with the output's last lines. You can fix the config and retry with `r`, or press `s` to skip setup and start anyway.
   - **Symlink trade-off:** symlinking `node_modules` is instant and uses no disk, but every thread shares it, so a thread that adds a dependency changes it for all of them. Copying or installing per worktree is isolated but slower. With pnpm or bun a per-worktree install is fast thanks to their shared cache, so that's the suggested default for JS repos.
   - **First-run hint:** if a repo has no setup configured but its root has gitignored files that look needed (`.env*`, `node_modules`, `venv`/`.venv`), the first thread shows a one-time hint offering a suggested config, which you accept, edit or dismiss. Nothing is copied or run without config.
-  - **Secrets:** copied `.env` files land in the worktree folder under `~/.custom-harness/`, outside the repo. They're removed with the worktree when the thread is merged or discarded.
+  - **Secrets:** copied `.env` files land in the worktree folder under `~/.baton/`, outside the repo. They're removed with the worktree when the thread is merged or discarded.
 - **Checkpoints:** the harness commits after each finished todo, so there's always a clean point to rebase from.
-- **Review (`d`, the default):** soft-reset the thread branch to its merge-base with `main`, so the whole change is staged as one diff against `main`. Then open the worktree in a new window of the configured editor and write a review request to `~/.custom-harness/review-requests/`. A tiny companion extension (VS Code and Cursor) sees the request for its workspace folder and runs `git.viewStagedChanges` to open the multi-file diff. The editor CLIs can't run commands themselves, which the spike confirmed. Without the extension, the window just opens.
+- **Review (`d`, the default):** soft-reset the thread branch to its merge-base with `main`, so the whole change is staged as one diff against `main`. Then open the worktree in a new window of the configured editor and write a review request to `~/.baton/review-requests/`. A tiny companion extension (VS Code and Cursor) sees the request for its workspace folder and runs `git.viewStagedChanges` to open the multi-file diff. The editor CLIs can't run commands themselves, which the spike confirmed. Without the extension, the window just opens.
 - **Open window (`o`):** `<editor> -n <worktree>` with nothing else.
 - **Merge (`m`), a squash, always confirmed:** `m` never merges directly. It opens a confirmation panel showing:
   - the thread's title and branch, and the commit message the squash will use
@@ -126,7 +126,7 @@ For debugging or steering a thread by hand, `t` opens its session as a real, int
   Only `y` proceeds. Any other key (Esc, `n`, Enter) cancels. If the thread isn't idle, `m` refuses and says why, with no option to force it.
   1. In the worktree, commit anything uncommitted, then squash the branch into one commit (`git reset --soft <merge-base>` + commit with the thread title and its done todos as the message).
   2. `git rebase main`. Squashing first means a conflict only has to be resolved once, not once per checkpoint. On a conflict, the thread gets a follow-up asking Claude to resolve it and run `git rebase --continue` (the one time it may run rebase). Afterwards the harness checks the rebase finished: if so the thread is back to review and you press `m` again (fresh diffstat); if not, it needs you (`● conflict`). Checkpoint commits are skipped while a rebase is in progress.
-  3. In the repo root, `git merge --ff-only harness/<slug>`, so main gets exactly that one commit. Blocked up front (never forced) if the root isn't on `main`, or its uncommitted changes overlap the files the merge touches.
+  3. In the repo root, `git merge --ff-only baton/<slug>`, so main gets exactly that one commit. Blocked up front (never forced) if the root isn't on `main`, or its uncommitted changes overlap the files the merge touches.
   4. Stop the session, remove the worktree (`--force`, for copied files like `.env`) and delete the branch, and drop the thread from the list.
 - **Integration check (part of `m`):** before the confirmation panel opens, the harness asks the master: "Thread X is about to merge. Here is its goal, todos and diffstat, plus its linked threads and what merged recently. Does its work need connecting to anything before it lands?" The master can read the code (it has `Read`/`Grep`/`Glob` at the repo root and the thread's worktree path), then answers with `integration_verdict`:
   - **Not needed:** the panel shows "Integration: none needed" with the master's one-line reason, and `y` merges as usual.
@@ -176,17 +176,17 @@ For debugging or steering a thread by hand, `t` opens its session as a real, int
 | q / Ctrl-C | Quit. State is saved and sessions stop cleanly. |
 
 ## Persistence
-- The state file is `~/.custom-harness/<repo>-<hash>/state.json`. It holds threads, todos, statuses, session ids, the master's session id and the thread queue, and is written on every change.
+- The state file is `~/.baton/<repo>-<hash>/state.json`. It holds threads, todos, statuses, session ids, the master's session id and the thread queue, and is written on every change.
 - Transcripts aren't stored. Claude Code already keeps sessions on disk, so `--resume` brings the context back. The UI shows "resumed" plus new events.
 - On relaunch, every thread that was `running` comes back `paused` and waits for `r`. Everything else keeps its state.
 
-## Config (`~/.custom-harness/config.json`, overridable per repo)
-`editor` (default `code`), `terminal` (command template for the `t` handoff, default macOS Terminal), `notify` (macOS notifications when a thread needs you, default off), `maxRunningThreads` (default 5), `mainBranch` (default `main`), `claudePath`, `threadSystemPrompt`. Per-repo settings (`worktreeSetup`) can also live in `.harness.json` at the repo root.
+## Config (`~/.baton/config.json`, overridable per repo)
+`editor` (default `code`), `terminal` (command template for the `t` handoff, default macOS Terminal), `notify` (macOS notifications when a thread needs you, default off), `maxRunningThreads` (default 5), `mainBranch` (default `main`), `claudePath`, `threadSystemPrompt`. Per-repo settings (`worktreeSetup`) can also live in `.baton.json` at the repo root.
 
 ## Milestones
 0. ~~**Spike**~~ done. See `spike/FINDINGS.md`.
-1. ~~**One thread end to end:**~~ done. Worktree, SessionRunner, todo/follow-up queue, checkpoint commits, minimal Ink view. Run with `bin/harness` inside a repo.
-2. ~~**Many threads:**~~ done. Thread list with a Master row (typing there starts a new thread; the selected row is where you type), ↑/↓ threads and → / ← into todos, a running-thread cap with fair queueing, the needs-you flag (sidebar badge, header count, bell, `n`), non-blocking thread creation, and worktree setup (`.harness.json`, `setting-up`, `r`/`s`, one-time hint).
+1. ~~**One thread end to end:**~~ done. Worktree, SessionRunner, todo/follow-up queue, checkpoint commits, minimal Ink view. Run with `bin/baton` inside a repo.
+2. ~~**Many threads:**~~ done. Thread list with a Master row (typing there starts a new thread; the selected row is where you type), ↑/↓ threads and → / ← into todos, a running-thread cap with fair queueing, the needs-you flag (sidebar badge, header count, bell, `n`), non-blocking thread creation, and worktree setup (`.baton.json`, `setting-up`, `r`/`s`, one-time hint).
 3. ~~**Finish threads:**~~ done. `m` → merge confirmation panel (commit message, todos with unfinished ones flagged, diffstat, warnings/blockers) → `y` squashes, rebases onto the base branch (conflicts go back to the thread, then `m` again), fast-forwards the base in the main checkout, removes the worktree and branch. `x` → discard confirmation → removes them without merging. The master's integration check and post-merge syncing stay in milestone 7.
 4. **Master:** MCP server, MasterRunner, routing input through the master. (Moved ahead of persistence so the ideas → master → threads flow is usable sooner.)
 5. **Persistence and handoff:** state.json, paused-on-relaunch, `--resume`, and the `t` terminal handoff, which reuses the same resume path.

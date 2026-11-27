@@ -46,16 +46,16 @@ export interface Worktree {
   slug: string;
 }
 
-/** Create `harness/<slug>` from `base` in a worktree outside the repo. Picks a free slug. */
+/** Create `baton/<slug>` from `base` in a worktree outside the repo. Picks a free slug. */
 export async function createWorktree(root: string, slug: string, base: string): Promise<Worktree> {
   const dir = worktreesDir(root);
   mkdirSync(dir, { recursive: true });
   let candidate = slug;
-  for (let n = 2; existsSync(join(dir, candidate)) || (await branchExists(root, `harness/${candidate}`)); n++) {
+  for (let n = 2; existsSync(join(dir, candidate)) || (await branchExists(root, `baton/${candidate}`)); n++) {
     candidate = `${slug}-${n}`;
   }
   const path = join(dir, candidate);
-  const branch = `harness/${candidate}`;
+  const branch = `baton/${candidate}`;
   await git(root, ['worktree', 'add', '-b', branch, path, base]);
   // Resolve symlinks (macOS /var -> /private/var) so paths match what Claude reports.
   return { path: realpathSync(path), branch, slug: candidate };

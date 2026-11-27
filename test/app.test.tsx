@@ -401,7 +401,7 @@ describe('thread naming', () => {
       release('Add login rate limiting');
       await waitFor(() => !!ctx.thread, 3000, 'thread');
       assert.deepEqual(ctx.createdWith, ['Add login rate limiting']);
-      assert.equal(ctx.thread!.state.branch, 'harness/add-login-rate-limiting');
+      assert.equal(ctx.thread!.state.branch, 'baton/add-login-rate-limiting');
       assert.equal(ctx.thread!.state.items[0]!.title, 'Add login rate limiting');
       assert.equal(ctx.thread!.state.items[0]!.text, 'the login endpoint needs rate limiting per IP and per account');
       await tick();
@@ -660,7 +660,7 @@ describe('finishing threads in the UI', () => {
       await waitFor(() => /y merge · any other key cancels/.test(ctx.app.lastFrame()!), 3000, 'panel');
       let frame = ctx.app.lastFrame()!;
       assert.match(frame, /⇢ Merge "Add greeting" into main/);
-      assert.match(frame, /harness\/add-greeting · 1 commit → 1 squashed commit · 1 file \+1 −0/);
+      assert.match(frame, /baton\/add-greeting · 1 commit → 1 squashed commit · 1 file \+1 −0/);
       assert.match(frame, /Commit message/);
       assert.match(frame, /hello\.txt/);
       assert.match(frame, /→ Add greeting · MERGE/);

@@ -14,7 +14,7 @@ const SHOW_CURSOR = '\x1b[?25h';
  */
 function enterAlternateScreen(): () => void {
   const out = process.stdout;
-  if (!out.isTTY || process.env.HARNESS_NO_ALT_SCREEN) return () => {};
+  if (!out.isTTY || process.env.BATON_NO_ALT_SCREEN) return () => {};
   out.write(ENTER_ALT_SCREEN + CLEAR_SCREEN);
   // Resizing (including zooming in/out) reflows the terminal; wipe the old frame so none of it is left
   // behind. Registered before Ink's own resize handler, so Ink redraws onto a clean screen.
@@ -48,18 +48,18 @@ async function main() {
   try {
     root = await findRepoRoot(process.cwd());
   } catch {
-    console.error('custom-harness: run this inside a git repository.');
+    console.error('baton: run this inside a git repository.');
     process.exit(1);
   }
-  const baseBranch = await resolveMainBranch(root, process.env.HARNESS_MAIN_BRANCH ?? 'main');
-  const claudePath = process.env.HARNESS_CLAUDE_PATH;
+  const baseBranch = await resolveMainBranch(root, process.env.BATON_MAIN_BRANCH ?? 'main');
+  const claudePath = process.env.BATON_CLAUDE_PATH;
   const sessionOpts = {
-    model: process.env.HARNESS_MODEL,
+    model: process.env.BATON_MODEL,
     claudePath,
-    titler: process.env.HARNESS_NO_TITLES ? undefined : claudeTitler({ claudePath, model: process.env.HARNESS_TITLE_MODEL }),
+    titler: process.env.BATON_NO_TITLES ? undefined : claudeTitler({ claudePath, model: process.env.BATON_TITLE_MODEL }),
   };
   const restoreScreen = enterAlternateScreen();
-  const maxRunning = process.env.HARNESS_MAX_THREADS ? Number(process.env.HARNESS_MAX_THREADS) : undefined;
+  const maxRunning = process.env.BATON_MAX_THREADS ? Number(process.env.BATON_MAX_THREADS) : undefined;
   const app = render(<App repoRoot={root} baseBranch={baseBranch} sessionOpts={sessionOpts} maxRunning={maxRunning} />, { exitOnCtrlC: false });
   try {
     await app.waitUntilExit();

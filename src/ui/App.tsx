@@ -642,7 +642,7 @@ export function App({ repoRoot, baseBranch, sessionOpts, manager: managerProp, i
     <Box flexDirection="column" width={cols} height={rows - 1}>
       <Box justifyContent="space-between" height={1}>
         <Text bold wrap="truncate">
-          custom-harness <Text dimColor>· {basename(repoRoot)} · base {baseBranch}</Text>
+          baton <Text dimColor>· {basename(repoRoot)} · base {baseBranch}</Text>
           {sidebarWidth === 0 ? <Text dimColor> · {s ? `${s.title} · ${needsYou(s) ?? s.status} · ${doneCount}/${items.length}` : 'Master'}</Text> : null}
         </Text>
         <Box flexShrink={0} marginLeft={1}>

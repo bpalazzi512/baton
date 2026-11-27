@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 export const FAKE_CLAUDE = fileURLToPath(new URL('./fake-claude.mjs', import.meta.url));
 
-/** A throwaway git repo on `main` with one commit, plus an isolated HARNESS_HOME. */
+/** A throwaway git repo on `main` with one commit, plus an isolated BATON_HOME. */
 export function makeRepo(): { root: string; home: string; cleanup: () => void } {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'harness-test-')));
   const root = join(base, 'repo');
@@ -16,7 +16,7 @@ export function makeRepo(): { root: string; home: string; cleanup: () => void } 
   g('config', 'user.email', 'test@example.com');
   g('config', 'user.name', 'Test');
   g('commit', '-q', '--allow-empty', '-m', 'init');
-  process.env.HARNESS_HOME = home;
+  process.env.BATON_HOME = home;
   return { root, home, cleanup: () => rmSync(base, { recursive: true, force: true }) };
 }
 

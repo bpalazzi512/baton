@@ -1,5 +1,5 @@
 {
-  "name": "custom-harness",
+  "name": "baton",
   "version": "1.0.0",
   "description": "Terminal harness that runs parallel Claude Code threads in git worktrees",
   "scripts": {
@@ -25,6 +25,6 @@
     "typescript": "^7.0.2"
   },
   "bin": {
-    "harness": "bin/harness"
+    "baton": "bin/baton"
   }
 }

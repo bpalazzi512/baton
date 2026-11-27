@@ -2,12 +2,12 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 
-/** Root for all harness data: ~/.custom-harness (override with HARNESS_HOME). */
+/** Root for all harness data: ~/.baton (override with BATON_HOME). */
 export function harnessHome(): string {
-  return process.env.HARNESS_HOME ?? join(homedir(), '.custom-harness');
+  return process.env.BATON_HOME ?? join(homedir(), '.baton');
 }
 
-/** Per-repo data dir: ~/.custom-harness/<repo-name>-<hash8>. */
+/** Per-repo data dir: ~/.baton/<repo-name>-<hash8>. */
 export function repoDataDir(repoRoot: string): string {
   const hash = createHash('sha256').update(repoRoot).digest('hex').slice(0, 8);
   return join(harnessHome(), `${basename(repoRoot)}-${hash}`);
