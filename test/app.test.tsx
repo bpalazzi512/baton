@@ -3,7 +3,7 @@ import { after, before, describe, test } from 'node:test';
 import { render } from 'ink-testing-library';
 import { ThreadManager } from '../src/manager.ts';
 import { Thread } from '../src/thread.ts';
-import { App, layoutTodos, layoutTranscript } from '../src/ui/App.tsx';
+import { App, layoutTodos, layoutTranscript, transcriptView, wheelDirection } from '../src/ui/App.tsx';
 import { lineText, renderMarkdown } from '../src/ui/markdown.ts';
 import { FAKE_CLAUDE, gitOut, makeRepo, waitFor } from './helpers.ts';
 
@@ -783,5 +783,98 @@ test('@ opens a file picker over the repo; ↓ moves, Tab inserts, Esc closes it
   } finally {
     unmount();
     r.cleanup();
+  }
+});
+
+test('wheelDirection reads SGR mouse-wheel events and ignores other input', () => {
+  assert.equal(wheelDirection('[<64;10;5M'), -1, 'wheel up (ESC already stripped by Ink)');
+  assert.equal(wheelDirection('\u001B[<65;10;5M'), 1, 'wheel down');
+  assert.equal(wheelDirection('[<69;1;1M'), 1, 'wheel down with shift held');
+  assert.equal(wheelDirection('[<66;10;5M'), 0, 'horizontal wheel is a no-op');
+  assert.equal(wheelDirection('[<0;10;5M'), 0, 'a click is a no-op');
+  assert.equal(wheelDirection('[<0;10;5m'), 0, 'a release is a no-op');
+  assert.equal(wheelDirection('a'), null);
+  assert.equal(wheelDirection(''), null);
+});
+
+const numbered = (n: number) => Array.from({ length: n }, (_, i) => ({ kind: 'harness' as const, text: `line ${i + 1}` }));
+
+test('transcriptView scrolls up from the tail, clamps at the top, and marks what is below', () => {
+  const entries = numbered(20);
+  assert.deepEqual(texts(transcriptView(entries, 40, 3, 0).lines), ['· line 18', '· line 19', '· line 20']);
+  const up = transcriptView(entries, 40, 3, 5);
+  assert.equal(up.scroll, 5);
+  assert.deepEqual(texts(up.lines), ['· line 14', '· line 15', '↓ 5 more lines · scroll down or PgDn to return']);
+  const top = transcriptView(entries, 40, 3, 999);
+  assert.equal(top.scroll, 18, 'clamped so the first line stays at the top');
+  assert.deepEqual(texts(top.lines).slice(0, 2), ['· line 1', '· line 2']);
+  assert.equal(transcriptView(numbered(2), 40, 3, 5).scroll, 0, 'nothing to scroll when it all fits');
+});
+
+test('the mouse wheel scrolls the transcript, not input history or the thread list', async () => {
+  const repo2 = makeRepo();
+  const t = await Thread.create(repo2.root, 'scroll', 'main', { claudePath: FAKE_CLAUDE });
+  t.state.transcript.push(...numbered(200));
+  const { lastFrame, stdin, unmount } = render(<App repoRoot={repo2.root} baseBranch="main" initialThread={t} />);
+  try {
+    await tick();
+    assert.match(lastFrame()!, /line 200/);
+    for (let i = 0; i < 4; i++) {
+      stdin.write('\u001B[<64;40;10M');
+      await tick();
+    }
+    let frame = lastFrame()!;
+    assert.doesNotMatch(frame, /line 200/, 'scrolled up off the tail');
+    assert.match(frame, /↓ 12 more lines/);
+    assert.match(frame, /→ scroll · TODO/, 'still typing to the same thread');
+    assert.doesNotMatch(frame, /\[<64/, 'the escape code never reaches the input box');
+
+    // New output while scrolled up doesn't move the view.
+    const before = frame.match(/line \d+/g)!.join(',');
+    t.state.transcript.push(...numbered(3).map((e) => ({ ...e, text: `new ${e.text}` })));
+    (t as any).changed();
+    await tick();
+    frame = lastFrame()!;
+    assert.equal(frame.match(/line \d+/g)!.join(','), before, 'same lines in view');
+    assert.match(frame, /↓ 15 more lines/);
+
+    // In the thread list the wheel still scrolls the transcript, not the selection.
+    stdin.write('\u001B');
+    await tick();
+    stdin.write('\u001B[<65;40;10M');
+    await tick();
+    assert.match(lastFrame()!, /↓ 12 more lines/);
+    assert.match(lastFrame()!, /›.* scroll/, 'the thread stays selected');
+
+    stdin.write('\u001B[6~'); // PgDn back to the tail
+    await tick();
+    stdin.write('\u001B[6~');
+    await tick();
+    assert.match(lastFrame()!, /new line 3/);
+    assert.doesNotMatch(lastFrame()!, /more lines/);
+  } finally {
+    await t.stop();
+    unmount();
+    repo2.cleanup();
+  }
+});
+
+test('full-width mode releases the mouse so the terminal can select text; leaving it captures again', async () => {
+  const calls: boolean[] = [];
+  const { lastFrame, stdin, unmount } = render(<App repoRoot={repo.root} baseBranch="main" onMouseCapture={(on) => calls.push(on)} />);
+  try {
+    await tick();
+    assert.deepEqual(calls, [true], 'captured at start');
+    stdin.write('\u001B');
+    await tick();
+    stdin.write('f');
+    await tick();
+    assert.deepEqual(calls, [true, false]);
+    assert.match(lastFrame()!, /drag to select text/);
+    stdin.write('f');
+    await tick();
+    assert.deepEqual(calls, [true, false, true]);
+  } finally {
+    unmount();
   }
 });
